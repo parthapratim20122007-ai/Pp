@@ -86,6 +86,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.example.ai.HinglishTtsService
 import com.example.audio.AudioPlayerEngine
+import com.example.audio.DeviceTtsPlayer
+import com.example.audio.PlayerState
 import com.example.audio.WavUtils
 import com.example.data.ClipRepository
 import com.example.data.SunoDatabase
@@ -93,6 +95,7 @@ import com.example.data.UserPreferences
 import com.example.data.UserPreferencesRepository
 import com.example.model.PlaybackSpeeds
 import com.example.model.TextUtils
+import com.example.model.VoiceEngineMode
 import com.example.ui.theme.SunoVoiceTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -116,11 +119,13 @@ private const val TAG = "QuickReadActivity"
  */
 class QuickReadActivity : ComponentActivity() {
     private lateinit var playerEngine: AudioPlayerEngine
+    private lateinit var deviceTtsPlayer: DeviceTtsPlayer
     private lateinit var ttsService: HinglishTtsService
     private lateinit var prefsRepository: UserPreferencesRepository
     private lateinit var clipRepository: ClipRepository
 
     private var activeJob: Job? = null
+    private var isUsingDeviceTts by mutableStateOf(false)
     private var currentText by mutableStateOf("")
     private var currentPrefs by mutableStateOf(UserPreferences())
     private var statusMessage by mutableStateOf("Starting Hinglish voice…")
@@ -168,24 +173,58 @@ class QuickReadActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         playerEngine = AudioPlayerEngine(this)
+        deviceTtsPlayer = DeviceTtsPlayer(this)
         ttsService = HinglishTtsService()
         prefsRepository = UserPreferencesRepository(this)
         clipRepository = ClipRepository(this, SunoDatabase.getInstance(this).savedClipDao())
 
         setContent {
             SunoVoiceTheme(darkTheme = true) {
-                val playerState by playerEngine.state.collectAsStateWithLifecycle()
+                val aiPlayerState by playerEngine.state.collectAsStateWithLifecycle()
+                val deviceState by deviceTtsPlayer.state.collectAsStateWithLifecycle()
                 var tokenInput by remember { mutableStateOf("") }
+
+                val displayPlayerState = if (isUsingDeviceTts) {
+                    PlayerState(
+                        isPrepared = true,
+                        isPlaying = deviceState.isSpeaking,
+                        speed = deviceState.speed,
+                        positionMs = (deviceState.progressFraction * 1000f).toLong(),
+                        durationMs = 1000L,
+                    )
+                } else {
+                    aiPlayerState
+                }
 
                 FloatingQuickReadOverlay(
                     text = currentText,
-                    voiceLabel = "${currentPrefs.selectedVoice.displayName} • ${currentPrefs.deliveryStyle.label}",
-                    statusMessage = statusMessage,
-                    isGenerating = isGenerating,
-                    errorMessage = errorMessage,
+                    voiceLabel = if (isUsingDeviceTts) {
+                        deviceState.activeVoiceLabel
+                    } else {
+                        "${currentPrefs.selectedVoice.displayName} • ${currentPrefs.deliveryStyle.label}"
+                    },
+                    statusMessage = if (isUsingDeviceTts) {
+                        if (deviceState.isSpeaking) "Unlimited Free • Speaking" else "Unlimited Free • Paused"
+                    } else statusMessage,
+                    isGenerating = !isUsingDeviceTts && isGenerating,
+                    errorMessage = if (isUsingDeviceTts) deviceState.error else errorMessage,
                     noticeMessage = noticeMessage,
-                    playerState = playerState,
-                    onTogglePlayPause = { playerEngine.togglePlayPause() },
+                    playerState = displayPlayerState,
+                    onTogglePlayPause = {
+                        if (isUsingDeviceTts) {
+                            if (deviceState.isSpeaking) {
+                                deviceTtsPlayer.stop()
+                            } else if (currentText.isNotBlank()) {
+                                deviceTtsPlayer.speak(
+                                    text = currentText,
+                                    speed = deviceState.speed,
+                                    onFinished = { runOnUiThread { finishOverlay() } },
+                                )
+                            }
+                        } else {
+                            playerEngine.togglePlayPause()
+                        }
+                    },
                     onCycleSpeed = { cyclePlaybackSpeed() },
                     onRetry = { startReading(currentText) },
                     onEnableTrueOverlay = { openOverlayPermissionSettings() },
@@ -302,6 +341,21 @@ class QuickReadActivity : ComponentActivity() {
             val prefs = runCatching { prefsRepository.preferences.first() }.getOrDefault(UserPreferences())
             currentPrefs = prefs
 
+            if (prefs.engineMode == VoiceEngineMode.UNLIMITED_FREE) {
+                isUsingDeviceTts = true
+                isGenerating = false
+                playerEngine.stop()
+                statusMessage = "Unlimited Free • Speaking"
+                deviceTtsPlayer.speak(
+                    text = text,
+                    speed = prefs.playbackSpeed,
+                    onFinished = { runOnUiThread { finishOverlay() } },
+                )
+                return@launch
+            }
+
+            isUsingDeviceTts = false
+            deviceTtsPlayer.stop()
             val title = TextUtils.deriveTitle(text)
             val voiceLabel = "${prefs.selectedVoice.displayName} • ${prefs.deliveryStyle.label}"
 
@@ -393,11 +447,12 @@ class QuickReadActivity : ComponentActivity() {
     }
 
     private fun cyclePlaybackSpeed() {
-        val current = playerEngine.state.value.speed
+        val current = if (isUsingDeviceTts) deviceTtsPlayer.state.value.speed else playerEngine.state.value.speed
         val options = PlaybackSpeeds.options
         val idx = options.indexOfFirst { it == current }
         val next = options[(idx + 1) % options.size]
         playerEngine.setSpeed(next)
+        deviceTtsPlayer.setSpeed(next)
         currentPrefs = currentPrefs.copy(playbackSpeed = next)
         lifecycleScope.launch { prefsRepository.setPlaybackSpeed(next) }
     }
@@ -427,6 +482,9 @@ class QuickReadActivity : ComponentActivity() {
         if (::playerEngine.isInitialized) {
             playerEngine.stop()
         }
+        if (::deviceTtsPlayer.isInitialized) {
+            deviceTtsPlayer.stop()
+        }
         finish()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             @Suppress("DEPRECATION")
@@ -438,6 +496,9 @@ class QuickReadActivity : ComponentActivity() {
         activeJob?.cancel()
         if (::playerEngine.isInitialized) {
             playerEngine.release()
+        }
+        if (::deviceTtsPlayer.isInitialized) {
+            deviceTtsPlayer.release()
         }
         super.onDestroy()
     }

@@ -138,6 +138,7 @@ private fun SunoVoiceApp(viewModel: SunoViewModel) {
 
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
+    val deviceTtsState by viewModel.deviceTtsState.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val savedClips by viewModel.savedClips.collectAsStateWithLifecycle()
     var showPasteTokenDialog by remember { mutableStateOf(false) }
@@ -322,6 +323,7 @@ private fun SunoVoiceApp(viewModel: SunoViewModel) {
                         preferences = preferences,
                         synthesisState = uiState.synthesisState,
                         playerState = playerState,
+                        deviceTtsState = deviceTtsState,
                         onInputChange = viewModel::updateInputText,
                         onPasteFromClipboard = onPasteClipboard,
                         onClearInput = viewModel::clearInput,
@@ -334,6 +336,8 @@ private fun SunoVoiceApp(viewModel: SunoViewModel) {
                         onSeekTo = viewModel::seekTo,
                         onSkipBy = viewModel::skipBy,
                         onSelectSpeed = viewModel::setPlaybackSpeed,
+                        onSelectEngineMode = viewModel::selectEngineMode,
+                        onSwitchToUnlimitedAndRead = viewModel::switchToUnlimitedAndRead,
                         onShareAudio = onShareAudio,
                         onCopyDebugToken = if (BuildConfig.DEBUG) {
                             {

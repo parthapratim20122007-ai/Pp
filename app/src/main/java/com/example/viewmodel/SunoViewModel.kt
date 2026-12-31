@@ -8,6 +8,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.HinglishTtsService
 import com.example.audio.AudioPlayerEngine
+import com.example.audio.DeviceTtsPlayer
+import com.example.audio.DeviceTtsState
 import com.example.audio.PlayerState
 import com.example.audio.WavUtils
 import com.example.data.ClipRepository
@@ -17,6 +19,7 @@ import com.example.data.UserPreferences
 import com.example.data.UserPreferencesRepository
 import com.example.model.DeliveryStyle
 import com.example.model.TextUtils
+import com.example.model.VoiceEngineMode
 import com.example.model.VoiceProfile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +66,7 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
     private val prefsRepository = UserPreferencesRepository(application)
     private val ttsService = HinglishTtsService()
     private val playerEngine = AudioPlayerEngine(application)
+    private val deviceTtsPlayer = DeviceTtsPlayer(application)
 
     private var activeSynthesisJob: Job? = null
 
@@ -70,6 +74,7 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<ReaderUiState> = _uiState.asStateFlow()
 
     val playerState: StateFlow<PlayerState> = playerEngine.state
+    val deviceTtsState: StateFlow<DeviceTtsState> = deviceTtsPlayer.state
 
     val preferences: StateFlow<UserPreferences> = prefsRepository.preferences.stateIn(
         scope = viewModelScope,
@@ -142,8 +147,36 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { prefsRepository.setStyle(style) }
     }
 
+    fun selectEngineMode(mode: VoiceEngineMode) {
+        if (mode == VoiceEngineMode.UNLIMITED_FREE) {
+            activeSynthesisJob?.cancel()
+            activeSynthesisJob = null
+            playerEngine.stop()
+        } else {
+            deviceTtsPlayer.stop()
+        }
+        _uiState.update { it.copy(synthesisState = SynthesisState.Idle, previewingVoiceId = null) }
+        viewModelScope.launch { prefsRepository.setEngineMode(mode) }
+    }
+
+    fun switchToUnlimitedAndRead() {
+        viewModelScope.launch { prefsRepository.setEngineMode(VoiceEngineMode.UNLIMITED_FREE) }
+        val rawText = _uiState.value.inputText.trim()
+        if (rawText.isNotEmpty()) {
+            activeSynthesisJob?.cancel()
+            activeSynthesisJob = null
+            playerEngine.stop()
+            _uiState.update { it.copy(synthesisState = SynthesisState.Idle, previewingVoiceId = null) }
+            deviceTtsPlayer.speak(
+                text = rawText,
+                speed = preferences.value.playbackSpeed,
+            )
+        }
+    }
+
     fun setPlaybackSpeed(speed: Float) {
         playerEngine.setSpeed(speed)
+        deviceTtsPlayer.setSpeed(speed)
         viewModelScope.launch { prefsRepository.setPlaybackSpeed(speed) }
     }
 
@@ -163,6 +196,7 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
         activeSynthesisJob?.cancel()
         activeSynthesisJob = null
         playerEngine.stop()
+        deviceTtsPlayer.stop()
         _uiState.update {
             it.copy(
                 synthesisState = SynthesisState.Idle,
@@ -188,6 +222,19 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val prefs = preferences.value
+        if (prefs.engineMode == VoiceEngineMode.UNLIMITED_FREE) {
+            activeSynthesisJob?.cancel()
+            activeSynthesisJob = null
+            playerEngine.stop()
+            _uiState.update { it.copy(synthesisState = SynthesisState.Idle, previewingVoiceId = null) }
+            deviceTtsPlayer.speak(
+                text = rawText,
+                speed = prefs.playbackSpeed,
+            )
+            return
+        }
+
+        deviceTtsPlayer.stop()
         startProgressiveSynthesis(
             text = rawText,
             voice = prefs.selectedVoice,
@@ -335,8 +382,22 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val prefs = preferences.value
+        if (prefs.engineMode == VoiceEngineMode.UNLIMITED_FREE) {
+            playerEngine.stop()
+            _uiState.update { it.copy(synthesisState = SynthesisState.Idle, previewingVoiceId = voice.id) }
+            deviceTtsPlayer.speak(
+                text = PREVIEW_SAMPLE_TEXT,
+                speed = prefs.playbackSpeed,
+                onFinished = {
+                    _uiState.update { it.copy(previewingVoiceId = null) }
+                },
+            )
+            return
+        }
+
         activeSynthesisJob?.cancel()
         playerEngine.pause()
+        deviceTtsPlayer.stop()
 
         activeSynthesisJob = viewModelScope.launch {
             _uiState.update {
@@ -496,6 +557,7 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         activeSynthesisJob?.cancel()
         playerEngine.release()
+        deviceTtsPlayer.release()
         super.onCleared()
     }
 }

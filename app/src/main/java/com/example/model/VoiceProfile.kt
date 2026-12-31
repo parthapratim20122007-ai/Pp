@@ -1,5 +1,27 @@
 package com.example.model
 
+enum class VoiceEngineMode(
+    val id: String,
+    val label: String,
+    val subtitle: String,
+) {
+    UNLIMITED_FREE(
+        id = "unlimited_free",
+        label = "Unlimited Free",
+        subtitle = "Instant on-device Hinglish • Zero quota • Offline",
+    ),
+    STUDIO_AI(
+        id = "studio_ai",
+        label = "Studio HD (AI)",
+        subtitle = "Gemini studio male voice • Billing/quota applies",
+    );
+
+    companion object {
+        fun fromId(id: String?): VoiceEngineMode =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: UNLIMITED_FREE
+    }
+}
+
 enum class VoiceProfile(
     val id: String,
     val apiVoiceName: String,

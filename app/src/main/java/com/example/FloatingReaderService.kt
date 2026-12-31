@@ -37,6 +37,7 @@ import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import com.example.ai.HinglishTtsService
 import com.example.audio.AudioPlayerEngine
+import com.example.audio.DeviceTtsPlayer
 import com.example.audio.WavUtils
 import com.example.data.ClipRepository
 import com.example.data.SunoDatabase
@@ -44,6 +45,7 @@ import com.example.data.UserPreferences
 import com.example.data.UserPreferencesRepository
 import com.example.model.PlaybackSpeeds
 import com.example.model.TextUtils
+import com.example.model.VoiceEngineMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -74,9 +76,13 @@ class FloatingReaderService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var playerEngine: AudioPlayerEngine
+    private lateinit var deviceTtsPlayer: DeviceTtsPlayer
     private lateinit var ttsService: HinglishTtsService
     private lateinit var prefsRepository: UserPreferencesRepository
     private lateinit var clipRepository: ClipRepository
+
+    private var isUsingDeviceTts: Boolean = false
+    private var deviceObserverJob: Job? = null
 
     private var overlayView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
@@ -102,12 +108,14 @@ class FloatingReaderService : Service() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         playerEngine = AudioPlayerEngine(this)
+        deviceTtsPlayer = DeviceTtsPlayer(this)
         ttsService = HinglishTtsService()
         prefsRepository = UserPreferencesRepository(this)
         clipRepository = ClipRepository(this, SunoDatabase.getInstance(this).savedClipDao())
         ensureNotificationChannel()
         startForegroundSafely("SunoVoice ready…")
         observePlayerState()
+        observeDeviceTtsState()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -445,7 +453,21 @@ class FloatingReaderService : Service() {
             elevation = dp(4).toFloat()
             contentDescription = "Play or pause"
             layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
-            setOnClickListener { playerEngine.togglePlayPause() }
+            setOnClickListener {
+                if (isUsingDeviceTts) {
+                    if (deviceTtsPlayer.state.value.isSpeaking) {
+                        deviceTtsPlayer.stop()
+                    } else if (currentText.isNotBlank()) {
+                        deviceTtsPlayer.speak(
+                            text = currentText,
+                            speed = deviceTtsPlayer.state.value.speed,
+                            onFinished = { serviceScope.launch { stopAndDismiss() } },
+                        )
+                    }
+                } else {
+                    playerEngine.togglePlayPause()
+                }
+            }
         }
         playPauseButton = playBtn
         row.addView(playBtn)
@@ -604,6 +626,7 @@ class FloatingReaderService : Service() {
         playerObserverJob?.cancel()
         playerObserverJob = serviceScope.launch {
             playerEngine.state.collect { st ->
+                if (isUsingDeviceTts) return@collect
                 val showSpinner = !st.isPrepared || st.isBufferingNext
                 loadingSpinner?.visibility = if (showSpinner) View.VISIBLE else View.GONE
                 equalizerContainer?.visibility = if (showSpinner) View.GONE else View.VISIBLE
@@ -633,11 +656,41 @@ class FloatingReaderService : Service() {
         }
     }
 
+    private fun observeDeviceTtsState() {
+        deviceObserverJob?.cancel()
+        deviceObserverJob = serviceScope.launch {
+            deviceTtsPlayer.state.collect { dst ->
+                if (!isUsingDeviceTts) return@collect
+                if (dst.error != null) {
+                    showOverlayError(dst.error)
+                    return@collect
+                }
+                loadingSpinner?.visibility = View.GONE
+                equalizerContainer?.visibility = View.VISIBLE
+                updateEqualizerAnimation(dst.isSpeaking)
+                playPauseButton?.setImageResource(
+                    if (dst.isSpeaking) android.R.drawable.ic_media_pause
+                    else android.R.drawable.ic_media_play
+                )
+                speedButton?.text = PlaybackSpeeds.format(dst.speed)
+                progressBar?.progress = (dst.progressFraction * 1000f).toInt().coerceIn(0, 1000)
+                if (dst.isSpeaking) {
+                    setStatusBadge("SUNOVOICE • UNLIMITED", "#4ADE80")
+                    val partInfo = if (dst.totalParts > 1) "Part ${dst.currentPart}/${dst.totalParts} • " else ""
+                    subtitleTextView?.text = "${partInfo}${dst.activeVoiceLabel}"
+                } else {
+                    setStatusBadge("SUNOVOICE • READY", "#FFB547")
+                    subtitleTextView?.text = "Tap Play to read • Free Unlimited"
+                }
+            }
+        }
+    }
+
     private fun startReadingText(text: String) {
         activeSynthesisJob?.cancel()
         currentText = text
         titleTextView?.text = TextUtils.deriveTitle(text)
-        subtitleTextView?.text = "Loading fast Hinglish voice…"
+        subtitleTextView?.text = "Starting Hinglish voice…"
         subtitleTextView?.setTextColor(Color.parseColor("#B8C0D0"))
         loadingSpinner?.visibility = View.VISIBLE
         equalizerContainer?.visibility = View.GONE
@@ -648,9 +701,26 @@ class FloatingReaderService : Service() {
 
         activeSynthesisJob = serviceScope.launch {
             val prefs = runCatching { prefsRepository.preferences.first() }.getOrDefault(UserPreferences())
+            speedButton?.text = PlaybackSpeeds.format(prefs.playbackSpeed)
+
+            if (prefs.engineMode == VoiceEngineMode.UNLIMITED_FREE) {
+                isUsingDeviceTts = true
+                playerEngine.stop()
+                updateNotification("Unlimited free Hinglish reading…")
+                deviceTtsPlayer.speak(
+                    text = text,
+                    speed = prefs.playbackSpeed,
+                    onFinished = {
+                        serviceScope.launch { stopAndDismiss() }
+                    },
+                )
+                return@launch
+            }
+
+            isUsingDeviceTts = false
+            deviceTtsPlayer.stop()
             currentVoiceLabel = "${prefs.selectedVoice.displayName} • ${prefs.deliveryStyle.label}"
             currentStatusText = "Loading…"
-            speedButton?.text = PlaybackSpeeds.format(prefs.playbackSpeed)
             updateNotification("Speaking in ${prefs.selectedVoice.displayName}…")
 
             playerEngine.beginProgressiveSession(
@@ -738,29 +808,46 @@ class FloatingReaderService : Service() {
         updateEqualizerAnimation(false)
         setStatusBadge("SUNOVOICE • TAP TO FIX", "#F87171")
         subtitleTextView?.setTextColor(Color.parseColor("#FFB4AB"))
-        subtitleTextView?.text = if (message.contains("app check", ignoreCase = true)) {
-            "App Check token invalid — open SunoVoice & Paste Token."
-        } else {
-            message
+        val isQuotaError = message.contains("quota", ignoreCase = true) ||
+            message.contains("billing", ignoreCase = true) ||
+            message.contains("exceeded", ignoreCase = true)
+        val isAppCheckError = message.contains("app check", ignoreCase = true)
+        subtitleTextView?.text = when {
+            isQuotaError -> "AI quota full — tap card for Unlimited Free voice!"
+            isAppCheckError -> "App Check token invalid — tap to fix or use Free voice."
+            else -> message
         }
         overlayView?.setOnClickListener {
-            val openApp = Intent(this, MainActivity::class.java).apply {
-                action = Intent.ACTION_SEND
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, currentText)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            if (isQuotaError) {
+                isUsingDeviceTts = true
+                overlayView?.setOnClickListener(null)
+                subtitleTextView?.setTextColor(Color.parseColor("#B8C0D0"))
+                serviceScope.launch { prefsRepository.setEngineMode(VoiceEngineMode.UNLIMITED_FREE) }
+                deviceTtsPlayer.speak(
+                    text = currentText,
+                    speed = playerEngine.state.value.speed,
+                    onFinished = { serviceScope.launch { stopAndDismiss() } },
+                )
+            } else {
+                val openApp = Intent(this, MainActivity::class.java).apply {
+                    action = Intent.ACTION_SEND
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, currentText)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                startActivity(openApp)
+                stopAndDismiss()
             }
-            startActivity(openApp)
-            stopAndDismiss()
         }
     }
 
     private fun cycleSpeed() {
-        val current = playerEngine.state.value.speed
+        val current = if (isUsingDeviceTts) deviceTtsPlayer.state.value.speed else playerEngine.state.value.speed
         val options = PlaybackSpeeds.options
         val idx = options.indexOfFirst { it == current }
         val next = options[(idx + 1) % options.size]
         playerEngine.setSpeed(next)
+        deviceTtsPlayer.setSpeed(next)
         serviceScope.launch { prefsRepository.setPlaybackSpeed(next) }
     }
 
@@ -768,6 +855,7 @@ class FloatingReaderService : Service() {
         activeSynthesisJob?.cancel()
         activeSynthesisJob = null
         playerEngine.stop()
+        deviceTtsPlayer.stop()
         removeOverlayView()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -783,9 +871,11 @@ class FloatingReaderService : Service() {
 
     override fun onDestroy() {
         playerObserverJob?.cancel()
+        deviceObserverJob?.cancel()
         activeSynthesisJob?.cancel()
         removeOverlayView()
         playerEngine.release()
+        deviceTtsPlayer.release()
         serviceScope.cancel()
         super.onDestroy()
     }

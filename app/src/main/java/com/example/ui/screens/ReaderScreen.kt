@@ -65,11 +65,16 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.BuildConfig
 import com.example.R
+import com.example.audio.DeviceTtsState
 import com.example.audio.PlayerState
 import com.example.data.UserPreferences
+import com.example.model.PlaybackSpeeds
 import com.example.model.TextUtils
+import com.example.model.VoiceEngineMode
 import com.example.ui.components.StudioPlayerCard
 import com.example.viewmodel.SynthesisState
+import androidx.compose.material.icons.rounded.AllInclusive
+import androidx.compose.material3.LinearProgressIndicator
 
 @Composable
 fun ReaderScreen(
@@ -77,6 +82,7 @@ fun ReaderScreen(
     preferences: UserPreferences,
     synthesisState: SynthesisState,
     playerState: PlayerState,
+    deviceTtsState: DeviceTtsState = DeviceTtsState(),
     onInputChange: (String) -> Unit,
     onPasteFromClipboard: () -> Unit,
     onClearInput: () -> Unit,
@@ -89,6 +95,8 @@ fun ReaderScreen(
     onSeekTo: (Long) -> Unit,
     onSkipBy: (Long) -> Unit,
     onSelectSpeed: (Float) -> Unit,
+    onSelectEngineMode: (VoiceEngineMode) -> Unit = {},
+    onSwitchToUnlimitedAndRead: () -> Unit = {},
     onShareAudio: () -> Unit,
     onCopyDebugToken: (() -> Unit)? = null,
     onPasteDebugToken: (() -> Unit)? = null,
@@ -206,6 +214,63 @@ fun ReaderScreen(
                 }
             }
 
+            // Engine mode selector: Unlimited Free (zero quota) vs Studio HD (Gemini AI)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                VoiceEngineMode.entries.forEach { mode ->
+                    val selected = preferences.engineMode == mode
+                    val isFree = mode == VoiceEngineMode.UNLIMITED_FREE
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 52.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { onSelectEngineMode(mode) }
+                            .testTag("engine_mode_${mode.id}"),
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (selected) {
+                            colorScheme.primary.copy(alpha = 0.16f)
+                        } else {
+                            colorScheme.surfaceContainer
+                        },
+                        border = BorderStroke(
+                            if (selected) 1.5.dp else 1.dp,
+                            if (selected) colorScheme.primary else colorScheme.outlineVariant,
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isFree) Icons.Rounded.AllInclusive else Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = if (selected) colorScheme.primary else colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (selected) colorScheme.primary else colorScheme.onSurface,
+                                    maxLines = 1,
+                                )
+                                Text(
+                                    text = if (isFree) "Zero quota • Instant" else "Gemini HD voice",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Generating status card
             AnimatedVisibility(
                 visible = isGenerating,
@@ -302,12 +367,44 @@ fun ReaderScreen(
                             color = colorScheme.onErrorContainer,
                         )
                         val isAppCheckError = err.contains("app check", ignoreCase = true)
+                        val isQuotaError = err.contains("quota", ignoreCase = true) ||
+                            err.contains("billing", ignoreCase = true) ||
+                            err.contains("exceeded", ignoreCase = true) ||
+                            err.contains("limit", ignoreCase = true)
+                        if (isQuotaError) {
+                            Text(
+                                text = "Gemini AI free quota poora ho gaya hai. Unlimited Free (on-device Hinglish) mode mein koi limit ya billing nahi lagti!",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onErrorContainer.copy(alpha = 0.92f),
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                         if (BuildConfig.DEBUG && isAppCheckError && (onCopyDebugToken != null || onPasteDebugToken != null)) {
                             Text(
                                 text = "Phone APK setup: agar token pehle se saved hai to Paste Token tap karein, warna Copy Token karke Firebase Console → App Check mein add karein.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colorScheme.onErrorContainer.copy(alpha = 0.88f),
                             )
+                        }
+                        if (isQuotaError || isAppCheckError) {
+                            Button(
+                                onClick = onSwitchToUnlimitedAndRead,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colorScheme.primary,
+                                    contentColor = colorScheme.onPrimary,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("switch_unlimited_free_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AllInclusive,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Use Unlimited Free Voice")
+                            }
                         }
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -354,6 +451,103 @@ fun ReaderScreen(
                             }
                         }
                     }
+                }
+            }
+
+            // Live Unlimited Free on-device player card
+            AnimatedVisibility(
+                visible = deviceTtsState.isSpeaking,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(22.dp),
+                    color = colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, colorScheme.primary.copy(alpha = 0.55f)),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(colorScheme.primary.copy(alpha = 0.2f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AllInclusive,
+                                    contentDescription = null,
+                                    tint = colorScheme.primary,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = deviceTtsState.currentTitle.ifBlank { "Reading Aloud" },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colorScheme.onSurface,
+                                    maxLines = 1,
+                                )
+                                val partInfo = if (deviceTtsState.totalParts > 1) {
+                                    "Part ${deviceTtsState.currentPart}/${deviceTtsState.totalParts} • "
+                                } else ""
+                                Text(
+                                    text = "${partInfo}${deviceTtsState.activeVoiceLabel} • ${PlaybackSpeeds.format(deviceTtsState.speed)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colorScheme.primary,
+                                )
+                            }
+                            IconButton(
+                                onClick = onStopAll,
+                                modifier = Modifier.testTag("stop_unlimited_tts_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Stop,
+                                    contentDescription = stringResource(R.string.action_stop),
+                                    tint = colorScheme.onSurface,
+                                )
+                            }
+                        }
+                        LinearProgressIndicator(
+                            progress = { deviceTtsState.progressFraction.coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = colorScheme.primary,
+                            trackColor = colorScheme.outlineVariant,
+                        )
+                    }
+                }
+            }
+
+            // Device TTS error notice if system speech engine is unavailable
+            AnimatedVisibility(
+                visible = deviceTtsState.error != null && preferences.engineMode == VoiceEngineMode.UNLIMITED_FREE,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically(),
+            ) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = colorScheme.errorContainer,
+                ) {
+                    Text(
+                        text = deviceTtsState.error.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(14.dp),
+                    )
                 }
             }
 
@@ -532,8 +726,8 @@ fun ReaderScreen(
 
                     // Primary Read Aloud Button
                     Button(
-                        onClick = onReadAloud,
-                        enabled = !isGenerating && inputText.isNotBlank(),
+                        onClick = if (deviceTtsState.isSpeaking) onStopAll else onReadAloud,
+                        enabled = !isGenerating && (inputText.isNotBlank() || deviceTtsState.isSpeaking),
                         shape = RoundedCornerShape(16.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colorScheme.primary,
@@ -547,16 +741,17 @@ fun ReaderScreen(
                             .testTag("read_aloud_button"),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.RecordVoiceOver,
+                            imageVector = if (deviceTtsState.isSpeaking) Icons.Rounded.Stop else Icons.Rounded.RecordVoiceOver,
                             contentDescription = null,
                             modifier = Modifier.size(22.dp),
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = if (isGenerating) {
-                                stringResource(R.string.status_synthesizing)
-                            } else {
-                                stringResource(R.string.action_read_aloud)
+                            text = when {
+                                deviceTtsState.isSpeaking -> stringResource(R.string.action_stop)
+                                isGenerating -> stringResource(R.string.status_synthesizing)
+                                preferences.engineMode == VoiceEngineMode.UNLIMITED_FREE -> "Read Now (Unlimited Free)"
+                                else -> stringResource(R.string.action_read_aloud)
                             },
                             style = MaterialTheme.typography.titleSmall,
                         )
