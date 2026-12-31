@@ -63,6 +63,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.BuildConfig
 import com.example.R
 import com.example.audio.PlayerState
 import com.example.data.UserPreferences
@@ -89,6 +90,7 @@ fun ReaderScreen(
     onSkipBy: (Long) -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onShareAudio: () -> Unit,
+    onCopyDebugToken: (() -> Unit)? = null,
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier,
 ) {
@@ -297,6 +299,14 @@ fun ReaderScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = colorScheme.onErrorContainer,
                         )
+                        val isAppCheckError = err.contains("app check", ignoreCase = true)
+                        if (BuildConfig.DEBUG && isAppCheckError && onCopyDebugToken != null) {
+                            Text(
+                                text = "Phone APK setup: neeche Copy Token tap karke Firebase Console → App Check → Manage debug tokens mein paste karein, phir Retry dabayein.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onErrorContainer.copy(alpha = 0.88f),
+                            )
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = onReadAloud,
@@ -307,6 +317,18 @@ fun ReaderScreen(
                                 modifier = Modifier.testTag("retry_synthesis_button"),
                             ) {
                                 Text(stringResource(R.string.action_retry))
+                            }
+                            if (BuildConfig.DEBUG && isAppCheckError && onCopyDebugToken != null) {
+                                OutlinedButton(
+                                    onClick = onCopyDebugToken,
+                                    border = BorderStroke(1.dp, colorScheme.onErrorContainer.copy(alpha = 0.6f)),
+                                    modifier = Modifier.testTag("copy_debug_token_button"),
+                                ) {
+                                    Text(
+                                        text = "Copy Token",
+                                        color = colorScheme.onErrorContainer,
+                                    )
+                                }
                             }
                             TextButton(onClick = onDismissError) {
                                 Text(

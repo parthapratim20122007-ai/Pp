@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -325,6 +326,18 @@ private fun SunoVoiceApp(viewModel: SunoViewModel) {
                         onSkipBy = viewModel::skipBy,
                         onSelectSpeed = viewModel::setPlaybackSpeed,
                         onShareAudio = onShareAudio,
+                        onCopyDebugToken = if (BuildConfig.DEBUG) {
+                            {
+                                val token = getLocalDebugAppCheckToken(context)
+                                if (!token.isNullOrBlank()) {
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    clipboard?.setPrimaryClip(ClipData.newPlainText("App Check Debug Token", token))
+                                    viewModel.showMessage("Debug token copied! Firebase Console → App Check mein add karein.")
+                                } else {
+                                    viewModel.showMessage("Debug token unavailable.")
+                                }
+                            }
+                        } else null,
                         contentPadding = screenPadding,
                     )
 
