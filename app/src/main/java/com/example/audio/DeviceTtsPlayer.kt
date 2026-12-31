@@ -1,6 +1,7 @@
 package com.example.audio
 
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -19,7 +20,7 @@ data class DeviceTtsState(
     val isReady: Boolean = false,
     val isSpeaking: Boolean = false,
     val currentTitle: String = "",
-    val activeVoiceLabel: String = "System Male (Free)",
+    val activeVoiceLabel: String = "Hindi/Hinglish (Free)",
     val speed: Float = 1.0f,
     val currentPart: Int = 0,
     val totalParts: Int = 0,
@@ -29,12 +30,15 @@ data class DeviceTtsState(
 
 /**
  * Truly unlimited, zero-quota, instant on-device Hinglish reader backed by Android's
- * built-in TextToSpeech engine. Prioritizes Indian English / Hindi male voices when installed.
+ * built-in TextToSpeech engine. Uses hi-IN + smart Devanagari speech phonetics for
+ * natural Hinglish reading (English words stay untouched), and en-IN for pure English.
  */
 class DeviceTtsPlayer(context: Context) {
     private val appContext = context.applicationContext
     private var tts: TextToSpeech? = null
     private var isInitialized = false
+    private var hindiVoice: Voice? = null
+    private var englishIndiaVoice: Voice? = null
     private var pendingSpeak: (() -> Unit)? = null
     private var currentChunks: List<String> = emptyList()
     private var currentSpeechRate: Float = 1.0f
@@ -54,12 +58,17 @@ class DeviceTtsPlayer(context: Context) {
             tts = TextToSpeech(appContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     isInitialized = true
-                    val selectedLabel = configureBestIndianVoice()
+                    cacheBestVoices()
                     attachListener()
+                    val defaultLabel = if (hindiVoice != null) {
+                        "Hindi/Hinglish (Free)"
+                    } else {
+                        "System Voice (Free)"
+                    }
                     _state.update {
                         it.copy(
                             isReady = true,
-                            activeVoiceLabel = selectedLabel,
+                            activeVoiceLabel = defaultLabel,
                             error = null,
                         )
                     }
@@ -89,56 +98,59 @@ class DeviceTtsPlayer(context: Context) {
         }
     }
 
-    private fun configureBestIndianVoice(): String {
-        val engine = tts ?: return "System Voice"
-        val indianLocale = Locale("en", "IN")
-        val hindiLocale = Locale("hi", "IN")
-
-        // Prefer installed en-IN or hi-IN male voice hints (Google TTS naming convention)
+    private fun cacheBestVoices() {
+        val engine = tts ?: return
         val voices = runCatching { engine.voices?.toList().orEmpty() }.getOrDefault(emptyList())
-        val maleHints = listOf("male", "-end-", "-ene-", "-hid-", "-hie-", "-hif-", "#male")
+        // Google TTS male voice IDs for hi-IN and en-IN
+        val hindiMaleHints = listOf("male", "-hid-", "-hie-", "-hif-", "#male", "wavenet-b", "wavenet-c", "neural2-b", "neural2-c")
+        val enMaleHints = listOf("male", "-end-", "-ene-", "#male", "wavenet-b", "wavenet-c", "neural2-b", "neural2-c")
 
-        fun scoreVoice(v: Voice): Int {
-            var score = 0
-            val loc = v.locale
-            if (loc.country.equals("IN", ignoreCase = true)) score += 40
-            if (loc.language.equals("en", ignoreCase = true)) score += 20
-            if (loc.language.equals("hi", ignoreCase = true)) score += 22
+        fun score(v: Voice, hints: List<String>): Int {
+            var s = 0
             val nameLower = v.name.lowercase(Locale.US)
-            if (maleHints.any { nameLower.contains(it) }) score += 30
-            if (nameLower.contains("local") || !v.isNetworkConnectionRequired) score += 10
-            if (v.quality >= Voice.QUALITY_HIGH) score += 8
-            return score
+            if (v.locale.country.equals("IN", ignoreCase = true)) s += 30
+            if (hints.any { nameLower.contains(it) }) s += 45
+            if (v.quality >= Voice.QUALITY_HIGH) s += 15
+            if (!v.isNetworkConnectionRequired) s += 12
+            if (nameLower.contains("local")) s += 8
+            return s
         }
 
-        val best = voices
-            .filter {
-                it.locale.language.equals("hi", ignoreCase = true) ||
-                    (it.locale.language.equals("en", ignoreCase = true) && it.locale.country.equals("IN", ignoreCase = true))
-            }
-            .maxByOrNull { scoreVoice(it) }
+        hindiVoice = voices
+            .filter { it.locale.language.equals("hi", ignoreCase = true) }
+            .maxByOrNull { score(it, hindiMaleHints) }
 
-        if (best != null) {
-            runCatching { engine.voice = best }
-            engine.setPitch(0.92f) // Warm natural male register
-            val label = if (best.locale.language.equals("hi", ignoreCase = true)) {
-                "Hindi/Hinglish (Unlimited)"
+        englishIndiaVoice = voices
+            .filter { it.locale.language.equals("en", ignoreCase = true) && it.locale.country.equals("IN", ignoreCase = true) }
+            .maxByOrNull { score(it, enMaleHints) }
+            ?: voices
+                .filter { it.locale.language.equals("en", ignoreCase = true) }
+                .maxByOrNull { score(it, enMaleHints) }
+    }
+
+    private fun applyVoiceForText(engine: TextToSpeech, isHinglish: Boolean): String {
+        return if (isHinglish) {
+            val hv = hindiVoice
+            if (hv != null) {
+                runCatching { engine.voice = hv }
             } else {
-                "Indian Hinglish (Unlimited)"
+                engine.setLanguage(Locale("hi", "IN"))
             }
-            return label
-        }
-
-        // Fallback to en-IN / hi-IN / device default locale
-        val rEn = engine.setLanguage(indianLocale)
-        if (rEn == TextToSpeech.LANG_MISSING_DATA || rEn == TextToSpeech.LANG_NOT_SUPPORTED) {
-            val rHi = engine.setLanguage(hindiLocale)
-            if (rHi == TextToSpeech.LANG_MISSING_DATA || rHi == TextToSpeech.LANG_NOT_SUPPORTED) {
-                engine.setLanguage(Locale.getDefault())
+            engine.setPitch(0.93f) // Slightly deeper natural male register
+            "Hindi/Hinglish (Unlimited)"
+        } else {
+            val ev = englishIndiaVoice
+            if (ev != null) {
+                runCatching { engine.voice = ev }
+            } else {
+                val res = engine.setLanguage(Locale("en", "IN"))
+                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    engine.setLanguage(Locale.getDefault())
+                }
             }
+            engine.setPitch(0.93f)
+            "Indian English (Unlimited)"
         }
-        engine.setPitch(0.92f)
-        return "System Voice (Unlimited)"
     }
 
     private fun attachListener() {
@@ -214,9 +226,16 @@ class DeviceTtsPlayer(context: Context) {
         val cleaned = TextUtils.prepareForSpeech(text)
         if (cleaned.isBlank()) return
 
+        val isHinglish = HinglishPhoneticHelper.isLikelyHinglish(cleaned)
+        val spokenText = if (isHinglish) {
+            HinglishPhoneticHelper.toSpokenHindiMixed(cleaned)
+        } else {
+            cleaned
+        }
+
         currentSpeechRate = speed.coerceIn(0.6f, 2.5f)
         onFinishedCallback = onFinished
-        currentChunks = TextUtils.splitIntoChunks(cleaned, maxChars = 1400)
+        currentChunks = TextUtils.splitIntoChunks(spokenText, maxChars = 1400)
         if (currentChunks.isEmpty()) return
 
         val title = TextUtils.deriveTitle(text)
@@ -245,8 +264,9 @@ class DeviceTtsPlayer(context: Context) {
                 activeSessionId++
                 val sid = activeSessionId
                 engine.stop()
+                val label = applyVoiceForText(engine, isHinglish)
+                _state.update { it.copy(activeVoiceLabel = label) }
                 engine.setSpeechRate(currentSpeechRate)
-                engine.setPitch(0.92f)
                 currentChunks.forEachIndexed { idx, chunk ->
                     val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
                     val params = Bundle()
@@ -291,5 +311,14 @@ class DeviceTtsPlayer(context: Context) {
         }
         tts = null
         isInitialized = false
+    }
+
+    companion object {
+        fun openVoiceSettings(context: Context) {
+            val intent = Intent("com.android.settings.TTS_SETTINGS").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(intent) }
+        }
     }
 }

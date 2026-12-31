@@ -114,7 +114,11 @@ class HinglishTtsService {
         style: DeliveryStyle,
         onChunkReady: suspend (index: Int, total: Int, pcm: PcmAudio) -> Unit,
     ): ByteArray = coroutineScope {
-        val chunks = TextUtils.splitIntoProgressiveChunks(text)
+        val chunks = if (text.trim().length <= 1400) {
+            listOf(text.trim())
+        } else {
+            TextUtils.splitIntoProgressiveChunks(text, firstChunkMax = 1000, restChunkMax = 1200)
+        }
         if (chunks.isEmpty()) {
             throw IllegalArgumentException("Please paste or enter some text first.")
         }

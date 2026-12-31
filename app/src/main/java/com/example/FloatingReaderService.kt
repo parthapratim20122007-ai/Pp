@@ -64,7 +64,9 @@ private const val TAG = "FloatingReaderService"
 private const val CHANNEL_ID = "sunovoice_floating_reader"
 private const val NOTIFICATION_ID = 4102
 const val EXTRA_READ_TEXT = "extra_read_text"
+const val EXTRA_SHOW_OVERLAY = "extra_show_overlay"
 private const val ACTION_STOP_FLOATING = "com.example.ACTION_STOP_FLOATING"
+private const val ACTION_TOGGLE_PLAY_PAUSE = "com.example.ACTION_TOGGLE_PLAY_PAUSE"
 
 /**
  * True draggable system-overlay player that floats over Gemini / other apps
@@ -103,6 +105,8 @@ class FloatingReaderService : Service() {
     private var currentText: String = ""
     private var currentVoiceLabel: String = ""
     private var currentStatusText: String = "Loading…"
+    private var lastNotifText: String = ""
+    private var lastNotifPlaying: Boolean? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -113,15 +117,21 @@ class FloatingReaderService : Service() {
         prefsRepository = UserPreferencesRepository(this)
         clipRepository = ClipRepository(this, SunoDatabase.getInstance(this).savedClipDao())
         ensureNotificationChannel()
-        startForegroundSafely("SunoVoice ready…")
+        startForegroundSafely("SunoVoice ready…", isPlaying = true)
         observePlayerState()
         observeDeviceTtsState()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP_FLOATING) {
-            stopAndDismiss()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP_FLOATING -> {
+                stopAndDismiss()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_PLAY_PAUSE -> {
+                togglePlayback()
+                return START_NOT_STICKY
+            }
         }
 
         val text = intent?.getStringExtra(EXTRA_READ_TEXT)?.trim()
@@ -130,17 +140,38 @@ class FloatingReaderService : Service() {
             return START_NOT_STICKY
         }
 
-        if (overlayView == null) {
+        val showOverlay = intent.getBooleanExtra(EXTRA_SHOW_OVERLAY, true)
+        if (showOverlay && overlayView == null) {
             showFloatingCard()
+        } else if (!showOverlay && overlayView != null) {
+            removeOverlayView()
         }
         startReadingText(text)
         return START_NOT_STICKY
     }
 
+    private fun togglePlayback() {
+        if (isUsingDeviceTts) {
+            if (deviceTtsPlayer.state.value.isSpeaking) {
+                deviceTtsPlayer.stop()
+            } else if (currentText.isNotBlank()) {
+                deviceTtsPlayer.speak(
+                    text = currentText,
+                    speed = deviceTtsPlayer.state.value.speed,
+                    onFinished = { serviceScope.launch { stopAndDismiss() } },
+                )
+            }
+        } else {
+            playerEngine.togglePlayPause()
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun startForegroundSafely(contentText: String) {
-        val notification = buildNotification(contentText)
+    private fun startForegroundSafely(contentText: String, isPlaying: Boolean = true) {
+        val notification = buildNotification(contentText, isPlaying)
+        lastNotifText = contentText
+        lastNotifPlaying = isPlaying
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
@@ -161,17 +192,27 @@ class FloatingReaderService : Service() {
             val manager = getSystemService(NotificationManager::class.java)
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Floating Hinglish Reader",
+                "Background & Floating Reader",
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "Controls for the floating SunoVoice player"
+                description = "Play, Pause, and Stop controls for SunoVoice playback"
                 setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
             manager.createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(statusText: String): Notification {
+    private fun buildNotification(statusText: String, isPlaying: Boolean = true): Notification {
+        val toggleIntent = Intent(this, FloatingReaderService::class.java).apply {
+            action = ACTION_TOGGLE_PLAY_PAUSE
+        }
+        val togglePending = PendingIntent.getService(
+            this,
+            2,
+            toggleIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val stopIntent = Intent(this, FloatingReaderService::class.java).apply {
             action = ACTION_STOP_FLOATING
         }
@@ -190,21 +231,35 @@ class FloatingReaderService : Service() {
             openAppIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val title = TextUtils.deriveTitle(currentText).ifBlank { "SunoVoice" }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("SunoVoice")
+            .setContentTitle(title)
             .setContentText(statusText)
-            .setOngoing(true)
+            .setSubText("SunoVoice")
+            .setOngoing(isPlaying)
+            .setOnlyAlertOnce(true)
             .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setContentIntent(openPending)
+            .addAction(
+                if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                if (isPlaying) "Pause" else "Play",
+                togglePending,
+            )
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
             .build()
     }
 
-    private fun updateNotification(text: String) {
+    private fun updateNotification(text: String, isPlaying: Boolean = true) {
+        if (text == lastNotifText && isPlaying == lastNotifPlaying) return
+        lastNotifText = text
+        lastNotifPlaying = isPlaying
         runCatching {
             val manager = getSystemService(NotificationManager::class.java)
-            manager.notify(NOTIFICATION_ID, buildNotification(text))
+            manager.notify(NOTIFICATION_ID, buildNotification(text, isPlaying))
         }
     }
 
@@ -642,14 +697,19 @@ class FloatingReaderService : Service() {
                     progressBar?.progress = pct
                 }
                 when {
-                    showSpinner -> setStatusBadge("SUNOVOICE • LOADING", "#FFB547")
+                    showSpinner -> {
+                        setStatusBadge("SUNOVOICE • LOADING", "#FFB547")
+                        updateNotification("Loading Hinglish voice…", isPlaying = true)
+                    }
                     st.isPlaying -> {
                         setStatusBadge("SUNOVOICE • PLAYING", "#4ADE80")
                         subtitleTextView?.text = "$currentStatusText • $currentVoiceLabel"
+                        updateNotification("Playing • $currentVoiceLabel", isPlaying = true)
                     }
                     else -> {
                         setStatusBadge("SUNOVOICE • PAUSED", "#94A3B8")
                         subtitleTextView?.text = "Paused • $currentVoiceLabel"
+                        updateNotification("Paused • Tap Play to resume", isPlaying = false)
                     }
                 }
             }
@@ -678,9 +738,11 @@ class FloatingReaderService : Service() {
                     setStatusBadge("SUNOVOICE • UNLIMITED", "#4ADE80")
                     val partInfo = if (dst.totalParts > 1) "Part ${dst.currentPart}/${dst.totalParts} • " else ""
                     subtitleTextView?.text = "${partInfo}${dst.activeVoiceLabel}"
+                    updateNotification("${partInfo}Playing in background", isPlaying = true)
                 } else {
                     setStatusBadge("SUNOVOICE • READY", "#FFB547")
                     subtitleTextView?.text = "Tap Play to read • Free Unlimited"
+                    updateNotification("Paused • Tap Play to read", isPlaying = false)
                 }
             }
         }

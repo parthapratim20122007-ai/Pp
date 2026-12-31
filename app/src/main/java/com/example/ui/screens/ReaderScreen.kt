@@ -63,8 +63,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import androidx.compose.ui.platform.LocalContext
 import com.example.BuildConfig
 import com.example.R
+import com.example.audio.DeviceTtsPlayer
 import com.example.audio.DeviceTtsState
 import com.example.audio.PlayerState
 import com.example.data.UserPreferences
@@ -74,6 +76,7 @@ import com.example.model.VoiceEngineMode
 import com.example.ui.components.StudioPlayerCard
 import com.example.viewmodel.SynthesisState
 import androidx.compose.material.icons.rounded.AllInclusive
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material3.LinearProgressIndicator
 
 @Composable
@@ -97,6 +100,7 @@ fun ReaderScreen(
     onSelectSpeed: (Float) -> Unit,
     onSelectEngineMode: (VoiceEngineMode) -> Unit = {},
     onSwitchToUnlimitedAndRead: () -> Unit = {},
+    onPlayInBackground: () -> Unit = {},
     onShareAudio: () -> Unit,
     onCopyDebugToken: (() -> Unit)? = null,
     onPasteDebugToken: (() -> Unit)? = null,
@@ -266,6 +270,46 @@ fun ReaderScreen(
                                     maxLines = 1,
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            if (preferences.engineMode == VoiceEngineMode.UNLIMITED_FREE) {
+                val context = LocalContext.current
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, colorScheme.outlineVariant),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Smart Hinglish Voice (hi-IN)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Best awaaz ke liye phone mein Google Hindi voice select karein.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(
+                            onClick = { DeviceTtsPlayer.openVoiceSettings(context) },
+                            modifier = Modifier.testTag("open_tts_settings_button"),
+                        ) {
+                            Text(
+                                text = "Settings",
+                                color = colorScheme.primary,
+                            )
                         }
                     }
                 }
@@ -754,6 +798,31 @@ fun ReaderScreen(
                                 else -> stringResource(R.string.action_read_aloud)
                             },
                             style = MaterialTheme.typography.titleSmall,
+                        )
+                    }
+
+                    // Background playback with top notification Pause / Play / Stop controls
+                    OutlinedButton(
+                        onClick = onPlayInBackground,
+                        enabled = inputText.isNotBlank(),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, colorScheme.secondary.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("play_in_background_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.NotificationsActive,
+                            contentDescription = null,
+                            tint = colorScheme.secondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Play in Background (Top Notification)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colorScheme.secondary,
                         )
                     }
                 }

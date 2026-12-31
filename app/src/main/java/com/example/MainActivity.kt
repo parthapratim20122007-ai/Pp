@@ -1,17 +1,23 @@
 package com.example
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -194,6 +200,36 @@ private fun SunoVoiceApp(viewModel: SunoViewModel) {
         }
     }
 
+    val startBackgroundService: () -> Unit = {
+        val textToRead = uiState.inputText.trim()
+        if (textToRead.isNotEmpty()) {
+            viewModel.stopPlaybackAndGeneration()
+            val svcIntent = Intent(context, FloatingReaderService::class.java).apply {
+                putExtra(EXTRA_READ_TEXT, textToRead)
+                putExtra(EXTRA_SHOW_OVERLAY, false)
+            }
+            ContextCompat.startForegroundService(context, svcIntent)
+            viewModel.showMessage("Background playback started! Upar notification se Pause/Play/Stop karein.")
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        // Start background playback regardless; user still sees audio even if notification denied
+        startBackgroundService()
+    }
+
+    val onPlayInBackground: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            startBackgroundService()
+        }
+    }
+
     val onPasteClipboard: () -> Unit = {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         val clipText = clipboard?.primaryClip
@@ -338,6 +374,7 @@ private fun SunoVoiceApp(viewModel: SunoViewModel) {
                         onSelectSpeed = viewModel::setPlaybackSpeed,
                         onSelectEngineMode = viewModel::selectEngineMode,
                         onSwitchToUnlimitedAndRead = viewModel::switchToUnlimitedAndRead,
+                        onPlayInBackground = onPlayInBackground,
                         onShareAudio = onShareAudio,
                         onCopyDebugToken = if (BuildConfig.DEBUG) {
                             {
