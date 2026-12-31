@@ -96,3 +96,26 @@ fun getLocalDebugAppCheckToken(context: Context): String? {
         prefs.getString(DEBUG_SECRET_KEY, null)?.takeIf { it.isNotBlank() }
     }.getOrNull()
 }
+
+/**
+ * Saves a user-provided registered App Check debug token synchronously in debug builds
+ * so testers don't need to re-register after reinstalling the APK.
+ */
+fun saveCustomDebugAppCheckToken(context: Context, token: String): Boolean {
+    if (!BuildConfig.DEBUG) return false
+    val cleaned = token.trim()
+    if (cleaned.length < 8) return false
+    return runCatching {
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(context)
+        }
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        val prefs = context.getSharedPreferences(
+            "$DEBUG_STORE_PREFIX$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+        prefs.edit()
+            .putString(DEBUG_SECRET_KEY, cleaned)
+            .commit()
+    }.getOrDefault(false)
+}

@@ -91,6 +91,8 @@ fun ReaderScreen(
     onSelectSpeed: (Float) -> Unit,
     onShareAudio: () -> Unit,
     onCopyDebugToken: (() -> Unit)? = null,
+    onPasteDebugToken: (() -> Unit)? = null,
+    onEnableFloatingMode: (() -> Unit)? = null,
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier,
 ) {
@@ -300,14 +302,17 @@ fun ReaderScreen(
                             color = colorScheme.onErrorContainer,
                         )
                         val isAppCheckError = err.contains("app check", ignoreCase = true)
-                        if (BuildConfig.DEBUG && isAppCheckError && onCopyDebugToken != null) {
+                        if (BuildConfig.DEBUG && isAppCheckError && (onCopyDebugToken != null || onPasteDebugToken != null)) {
                             Text(
-                                text = "Phone APK setup: neeche Copy Token tap karke Firebase Console → App Check → Manage debug tokens mein paste karein, phir Retry dabayein.",
+                                text = "Phone APK setup: agar token pehle se saved hai to Paste Token tap karein, warna Copy Token karke Firebase Console → App Check mein add karein.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colorScheme.onErrorContainer.copy(alpha = 0.88f),
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Button(
                                 onClick = onReadAloud,
                                 colors = ButtonDefaults.buttonColors(
@@ -318,14 +323,25 @@ fun ReaderScreen(
                             ) {
                                 Text(stringResource(R.string.action_retry))
                             }
-                            if (BuildConfig.DEBUG && isAppCheckError && onCopyDebugToken != null) {
+                            if (BuildConfig.DEBUG && isAppCheckError && onPasteDebugToken != null) {
                                 OutlinedButton(
+                                    onClick = onPasteDebugToken,
+                                    border = BorderStroke(1.dp, colorScheme.onErrorContainer.copy(alpha = 0.7f)),
+                                    modifier = Modifier.testTag("paste_debug_token_button"),
+                                ) {
+                                    Text(
+                                        text = "Paste Token",
+                                        color = colorScheme.onErrorContainer,
+                                    )
+                                }
+                            }
+                            if (BuildConfig.DEBUG && isAppCheckError && onCopyDebugToken != null) {
+                                TextButton(
                                     onClick = onCopyDebugToken,
-                                    border = BorderStroke(1.dp, colorScheme.onErrorContainer.copy(alpha = 0.6f)),
                                     modifier = Modifier.testTag("copy_debug_token_button"),
                                 ) {
                                     Text(
-                                        text = "Copy Token",
+                                        text = "Copy",
                                         color = colorScheme.onErrorContainer,
                                     )
                                 }
@@ -576,7 +592,10 @@ fun ReaderScreen(
                             modifier = Modifier.size(20.dp),
                         )
                     }
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
                         Text(
                             text = stringResource(R.string.share_tip_title),
                             style = MaterialTheme.typography.titleSmall,
@@ -587,6 +606,24 @@ fun ReaderScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = colorScheme.onSurfaceVariant,
                         )
+                        if (onEnableFloatingMode != null) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            OutlinedButton(
+                                onClick = onEnableFloatingMode,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, colorScheme.secondary.copy(alpha = 0.6f)),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 40.dp)
+                                    .testTag("enable_floating_overlay_button"),
+                            ) {
+                                Text(
+                                    text = "Enable Draggable Float Over Apps",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colorScheme.secondary,
+                                )
+                            }
+                        }
                     }
                 }
             }

@@ -4,8 +4,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -23,6 +25,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -33,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,10 +46,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.DragIndicator
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
@@ -53,11 +60,14 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -65,10 +75,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.example.ai.HinglishTtsService
@@ -89,14 +102,17 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private const val TAG = "QuickReadActivity"
 
 /**
- * Translucent floating overlay reader launched from ACTION_PROCESS_TEXT / ACTION_SEND.
- * Reads selected Gemini/chat text right over the current app with zero redirect;
- * tapping anywhere outside the floating card stops playback and dismisses immediately.
+ * Entry point for ACTION_PROCESS_TEXT / ACTION_SEND.
+ * - When "Display over other apps" permission is granted, immediately hands off to
+ *   FloatingReaderService (true draggable overlay with Gemini scrolling freely underneath!).
+ * - Otherwise shows an instant draggable translucent overlay card with a one-tap
+ *   "Float Over Apps" shortcut and clear X close button.
  */
 class QuickReadActivity : ComponentActivity() {
     private lateinit var playerEngine: AudioPlayerEngine
@@ -110,7 +126,8 @@ class QuickReadActivity : ComponentActivity() {
     private var statusMessage by mutableStateOf("Starting Hinglish voice…")
     private var errorMessage by mutableStateOf<String?>(null)
     private var isGenerating by mutableStateOf(false)
-    private var tokenCopiedNotice by mutableStateOf(false)
+    private var noticeMessage by mutableStateOf<String?>(null)
+    private var showPasteTokenDialog by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -122,14 +139,7 @@ class QuickReadActivity : ComponentActivity() {
             overridePendingTransition(0, 0)
         }
 
-        // Ensure Firebase App Check is configured cleanly inside the overlay too.
         configureAppCheck(this, intent)
-        enableEdgeToEdge()
-
-        playerEngine = AudioPlayerEngine(this)
-        ttsService = HinglishTtsService()
-        prefsRepository = UserPreferencesRepository(this)
-        clipRepository = ClipRepository(this, SunoDatabase.getInstance(this).savedClipDao())
 
         val incoming = extractIncomingText(intent)
         if (incoming.isNullOrBlank()) {
@@ -137,24 +147,94 @@ class QuickReadActivity : ComponentActivity() {
             return
         }
 
+        // If overlay permission is already granted, launch the true draggable system overlay & exit instantly!
+        if (Settings.canDrawOverlays(this)) {
+            val svcIntent = Intent(this, FloatingReaderService::class.java).apply {
+                putExtra(EXTRA_READ_TEXT, incoming)
+            }
+            runCatching {
+                ContextCompat.startForegroundService(this, svcIntent)
+                finish()
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    @Suppress("DEPRECATION")
+                    overridePendingTransition(0, 0)
+                }
+                return
+            }.onFailure {
+                Log.w(TAG, "Falling back to translucent activity overlay", it)
+            }
+        }
+
+        enableEdgeToEdge()
+
+        playerEngine = AudioPlayerEngine(this)
+        ttsService = HinglishTtsService()
+        prefsRepository = UserPreferencesRepository(this)
+        clipRepository = ClipRepository(this, SunoDatabase.getInstance(this).savedClipDao())
+
         setContent {
             SunoVoiceTheme(darkTheme = true) {
                 val playerState by playerEngine.state.collectAsStateWithLifecycle()
+                var tokenInput by remember { mutableStateOf("") }
+
                 FloatingQuickReadOverlay(
                     text = currentText,
                     voiceLabel = "${currentPrefs.selectedVoice.displayName} • ${currentPrefs.deliveryStyle.label}",
                     statusMessage = statusMessage,
                     isGenerating = isGenerating,
                     errorMessage = errorMessage,
-                    tokenCopied = tokenCopiedNotice,
+                    noticeMessage = noticeMessage,
                     playerState = playerState,
                     onTogglePlayPause = { playerEngine.togglePlayPause() },
                     onCycleSpeed = { cyclePlaybackSpeed() },
                     onRetry = { startReading(currentText) },
+                    onEnableTrueOverlay = { openOverlayPermissionSettings() },
                     onCopyDebugToken = if (BuildConfig.DEBUG) { { copyDebugToken() } } else null,
+                    onPasteDebugToken = if (BuildConfig.DEBUG) { { showPasteTokenDialog = true } } else null,
                     onOpenFullApp = { openInFullApp() },
                     onDismiss = { finishOverlay() },
                 )
+
+                if (showPasteTokenDialog && BuildConfig.DEBUG) {
+                    AlertDialog(
+                        onDismissRequest = { showPasteTokenDialog = false },
+                        title = { Text("Paste Registered Debug Token") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "Apna pehle se registered Firebase debug token yahan paste karein. Save karne ke baad app restart karein.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                OutlinedTextField(
+                                    value = tokenInput,
+                                    onValueChange = { tokenInput = it },
+                                    placeholder = { Text("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx") },
+                                    singleLine = true,
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    val saved = saveCustomDebugAppCheckToken(this@QuickReadActivity, tokenInput)
+                                    showPasteTokenDialog = false
+                                    if (saved) {
+                                        restartForNewToken()
+                                    } else {
+                                        noticeMessage = "Invalid token format."
+                                    }
+                                },
+                            ) {
+                                Text("Save & Restart")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showPasteTokenDialog = false }) {
+                                Text("Cancel")
+                            }
+                        },
+                    )
+                }
             }
         }
 
@@ -166,6 +246,14 @@ class QuickReadActivity : ComponentActivity() {
         setIntent(intent)
         val incoming = extractIncomingText(intent)
         if (!incoming.isNullOrBlank()) {
+            if (Settings.canDrawOverlays(this)) {
+                val svcIntent = Intent(this, FloatingReaderService::class.java).apply {
+                    putExtra(EXTRA_READ_TEXT, incoming)
+                }
+                ContextCompat.startForegroundService(this, svcIntent)
+                finishOverlay()
+                return
+            }
             startReading(incoming)
         }
     }
@@ -179,11 +267,34 @@ class QuickReadActivity : ComponentActivity() {
         }?.trim()
     }
 
+    private fun openOverlayPermissionSettings() {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName"),
+        )
+        runCatching { startActivity(intent) }
+    }
+
+    private fun restartForNewToken() {
+        val textCopy = currentText
+        finishOverlay()
+        val restart = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            if (textCopy.isNotBlank()) {
+                action = Intent.ACTION_SEND
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, textCopy)
+            }
+        }
+        startActivity(restart)
+        Runtime.getRuntime().exit(0)
+    }
+
     private fun startReading(text: String) {
         activeJob?.cancel()
         currentText = text
         errorMessage = null
-        tokenCopiedNotice = false
+        noticeMessage = null
         isGenerating = true
         statusMessage = "Loading fast Hinglish voice…"
 
@@ -247,7 +358,6 @@ class QuickReadActivity : ComponentActivity() {
                     }
                 )
 
-                // Save completed clip to Library in the background for offline replay.
                 val clipId = clipRepository.createClip(
                     sourceText = text,
                     voice = prefs.selectedVoice,
@@ -296,7 +406,7 @@ class QuickReadActivity : ComponentActivity() {
         val token = getLocalDebugAppCheckToken(this) ?: return
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         clipboard?.setPrimaryClip(ClipData.newPlainText("App Check Debug Token", token))
-        tokenCopiedNotice = true
+        noticeMessage = "Token copied!"
     }
 
     private fun openInFullApp() {
@@ -340,17 +450,21 @@ private fun FloatingQuickReadOverlay(
     statusMessage: String,
     isGenerating: Boolean,
     errorMessage: String?,
-    tokenCopied: Boolean,
+    noticeMessage: String?,
     playerState: com.example.audio.PlayerState,
     onTogglePlayPause: () -> Unit,
     onCycleSpeed: () -> Unit,
     onRetry: () -> Unit,
+    onEnableTrueOverlay: () -> Unit,
     onCopyDebugToken: (() -> Unit)?,
+    onPasteDebugToken: (() -> Unit)?,
     onOpenFullApp: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     var visible by remember { mutableStateOf(false) }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    var offsetY by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(Unit) {
         visible = true
@@ -362,11 +476,10 @@ private fun FloatingQuickReadOverlay(
         0f
     }
 
-    // Full-screen translucent scrim — tapping ANYWHERE outside the floating card stops & closes!
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.28f))
+            .background(Color.Black.copy(alpha = 0.24f))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -384,11 +497,18 @@ private fun FloatingQuickReadOverlay(
         ) {
             Surface(
                 modifier = Modifier
+                    .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
                     .fillMaxWidth()
                     .widthIn(max = 520.dp)
                     .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 20.dp)
-                    // Swallow taps on the card so only outside taps dismiss the overlay.
+                    .padding(horizontal = 16.dp, vertical = 22.dp)
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            offsetX += dragAmount.x
+                            offsetY += dragAmount.y
+                        }
+                    }
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -397,7 +517,7 @@ private fun FloatingQuickReadOverlay(
                     .testTag("overlay_player_card"),
                 shape = RoundedCornerShape(26.dp),
                 color = colorScheme.surfaceContainerHigh.copy(alpha = 0.97f),
-                border = BorderStroke(1.dp, colorScheme.primary.copy(alpha = 0.35f)),
+                border = BorderStroke(1.dp, colorScheme.primary.copy(alpha = 0.45f)),
                 tonalElevation = 10.dp,
                 shadowElevation = 18.dp,
             ) {
@@ -405,24 +525,32 @@ private fun FloatingQuickReadOverlay(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                            .padding(start = 10.dp, end = 6.dp, top = 12.dp, bottom = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            // Animated mini equalizer OR fast loading spinner
+                            Icon(
+                                imageVector = Icons.Rounded.DragIndicator,
+                                contentDescription = "Drag floating player",
+                                tint = colorScheme.primary.copy(alpha = 0.65f),
+                                modifier = Modifier.size(20.dp),
+                            )
+
+                            Spacer(modifier = Modifier.width(4.dp))
+
                             Box(
                                 modifier = Modifier
-                                    .size(44.dp)
+                                    .size(40.dp)
                                     .clip(CircleShape)
                                     .background(colorScheme.primary.copy(alpha = 0.16f)),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 if (isGenerating || playerState.isBufferingNext) {
                                     CircularProgressIndicator(
-                                        modifier = Modifier.size(22.dp),
+                                        modifier = Modifier.size(20.dp),
                                         strokeWidth = 2.5.dp,
                                         color = colorScheme.primary,
                                     )
@@ -434,7 +562,7 @@ private fun FloatingQuickReadOverlay(
                                 }
                             }
 
-                            Spacer(modifier = Modifier.width(12.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
 
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -463,13 +591,13 @@ private fun FloatingQuickReadOverlay(
                                         contentColor = colorScheme.onPrimary,
                                     ),
                                     modifier = Modifier
-                                        .size(48.dp)
+                                        .size(46.dp)
                                         .testTag("overlay_play_pause_button"),
                                 ) {
                                     Icon(
                                         imageVector = if (playerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                                         contentDescription = "Play or pause",
-                                        modifier = Modifier.size(26.dp),
+                                        modifier = Modifier.size(24.dp),
                                     )
                                 }
                             } else {
@@ -492,57 +620,90 @@ private fun FloatingQuickReadOverlay(
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
                                     contentDescription = "Close overlay",
-                                    tint = colorScheme.onSurfaceVariant,
+                                    tint = colorScheme.onSurface,
                                 )
                             }
                         }
 
-                        // Compact bottom control strip
+                        // Action chips row
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(end = 8.dp),
+                                .padding(start = 6.dp, end = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text(
-                                text = if (tokenCopied) {
-                                    "Token copied!"
-                                } else {
-                                    "Bahar tap karein band karne ke liye"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (tokenCopied) colorScheme.secondary else colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = colorScheme.secondary.copy(alpha = 0.16f),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(onClick = onEnableTrueOverlay),
+                            ) {
+                                Text(
+                                    text = noticeMessage ?: "Allow Float Over Apps",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colorScheme.secondary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                )
+                            }
 
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                if (errorMessage != null && errorMessage.contains("app check", ignoreCase = true) && onCopyDebugToken != null) {
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = colorScheme.errorContainer,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .clickable(onClick = onCopyDebugToken),
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                if (errorMessage != null && errorMessage.contains("app check", ignoreCase = true)) {
+                                    if (onPasteDebugToken != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = colorScheme.errorContainer,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable(onClick = onPasteDebugToken),
                                         ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.ContentCopy,
-                                                contentDescription = null,
-                                                tint = colorScheme.onErrorContainer,
-                                                modifier = Modifier.size(14.dp),
-                                            )
-                                            Text(
-                                                text = "Copy Token",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = colorScheme.onErrorContainer,
-                                            )
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.ContentPaste,
+                                                    contentDescription = null,
+                                                    tint = colorScheme.onErrorContainer,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Text(
+                                                    text = "Paste",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colorScheme.onErrorContainer,
+                                                )
+                                            }
+                                        }
+                                    } else if (onCopyDebugToken != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = colorScheme.errorContainer,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable(onClick = onCopyDebugToken),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.ContentCopy,
+                                                    contentDescription = null,
+                                                    tint = colorScheme.onErrorContainer,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Text(
+                                                    text = "Copy",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colorScheme.onErrorContainer,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -560,7 +721,7 @@ private fun FloatingQuickReadOverlay(
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
                                         color = colorScheme.primary,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                                     )
                                 }
 
@@ -579,7 +740,6 @@ private fun FloatingQuickReadOverlay(
                         }
                     }
 
-                    // Bottom progress bar
                     if (isGenerating || playerState.isBufferingNext) {
                         LinearProgressIndicator(
                             modifier = Modifier
