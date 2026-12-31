@@ -1,0 +1,75 @@
+<resources>
+    <string name="app_name">SunoVoice</string>
+    <string name="app_tagline">Clean Hinglish Male Voice Reader</string>
+    <string name="verbatim_badge">Exact Text • No Translation</string>
+
+    <!-- Navigation -->
+    <string name="nav_reader">Reader</string>
+    <string name="nav_voices">Voices</string>
+    <string name="nav_library">Library</string>
+
+    <!-- Reader Screen -->
+    <string name="reader_hero_title">Paste &amp; Suno</string>
+    <string name="reader_hero_subtitle">Apna copied chat text yahan paste karein — saaf Hinglish male awaaz mein bilkul waisa hi read hoga.</string>
+    <string name="reader_input_label">Text to read aloud</string>
+    <string name="reader_input_placeholder">Yahan apna copied Hinglish, Hindi ya English text paste karein… Ya Share button se seedha SunoVoice chunein.</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_read_aloud">Read Aloud</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_share_audio">Share Audio</string>
+    <string name="action_sample_text">Try Sample</string>
+    <string name="action_load_to_reader">Open in Reader</string>
+    <string name="clipboard_empty_message">Clipboard khali hai. Pehle koi text copy karein.</string>
+    <string name="shared_text_loaded">Shared text load ho gaya. Ready to read!</string>
+    <string name="share_tip_title">Tip: Direct Share from any app</string>
+    <string name="share_tip_body">Kisi bhi chat app mein text select karke Share → SunoVoice ya 3-dot → SunoVoice tap karein.</string>
+
+    <!-- Playback & Status -->
+    <string name="status_preparing_part">Synthesizing part %1$d of %2$d…</string>
+    <string name="status_synthesizing">Generating clean Hinglish audio…</string>
+    <string name="status_buffering_next">Preparing next part…</string>
+    <string name="status_playing">Now Playing</string>
+    <string name="status_paused">Paused</string>
+    <string name="status_ready">Audio Ready</string>
+    <string name="status_error_title">Audio could not be generated</string>
+    <string name="cd_play_pause">Play or pause audio</string>
+    <string name="cd_rewind_10">Rewind 10 seconds</string>
+    <string name="cd_forward_10">Forward 10 seconds</string>
+    <string name="cd_stop_playback">Stop playback</string>
+    <string name="cd_share_audio_clip">Share audio WAV file</string>
+    <string name="cd_studio_banner">Studio audio soundwave artwork</string>
+    <string name="cd_voice_icon">Voice profile icon</string>
+    <string name="cd_pin_clip">Pin or unpin clip</string>
+    <string name="cd_delete_clip">Delete clip</string>
+    <string name="cd_replay_clip">Replay saved audio clip</string>
+
+    <!-- Voices Screen -->
+    <string name="voices_title">Male Hinglish Voices</string>
+    <string name="voices_subtitle">Har voice text ko bina translate kiye, exact Hinglish pronunciation ke saath read karti hai.</string>
+    <string name="voices_style_label">Delivery Tone</string>
+    <string name="voices_speed_label">Default Playback Speed</string>
+    <string name="action_preview_voice">Test Voice</string>
+    <string name="action_stop_preview">Stop Test</string>
+    <string name="voice_active_badge">Selected</string>
+    <string name="voices_male_guarantee">All voices tuned for natural Indian Hinglish male speech</string>
+
+    <!-- Library Screen -->
+    <string name="library_title">Saved Clips</string>
+    <string name="library_subtitle">Offline replay ready — pehle generate kiye hue clips bina wait ke dubara sunein.</string>
+    <string name="library_search_hint">Search text or title…</string>
+    <string name="library_filter_all">All</string>
+    <string name="library_filter_pinned">Pinned</string>
+    <string name="library_empty_title">Abhi koi saved clip nahi</string>
+    <string name="library_empty_body">Reader tab mein koi text paste karke Read Aloud dabayein — generated clean audio automatically yahan save ho jayega.</string>
+    <string name="library_no_search_results">Koi matching clip nahi mila.</string>
+    <string name="library_offline_ready">Saved</string>
+    <string name="library_text_only">Text only</string>
+    <string name="library_delete_confirm_title">Delete clip?</string>
+    <string name="library_delete_confirm_body">Yeh clip aur iski saved audio file device se hata di jayegi.</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="word_count_format">%1$d words • ~%2$s</string>
+    <string name="sample_hinglish_clip">Bhai simple words mein samjhein to asynchronous programming ka matlab hai ki jab koi lamba kaam background mein chal raha ho, jaise API se data laana ya file download karna, tab app freeze nahi hota. User smoothly scroll kar sakta hai, buttons click kar sakta hai, aur jaise hi response ready hota hai, UI automatically update ho jata hai. Kotlin mein Coroutines aur Flow is kaam ko bahut clean aur safe bana dete hain.</string>
+</resources>

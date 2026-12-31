@@ -1,0 +1,6 @@
+{
+  "name": "SunoVoice",
+  "description": "Read aloud copied chat text verbatim in a natural-sounding Hinglish male voice with clean audio playback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
