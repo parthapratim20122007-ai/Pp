@@ -1,5 +1,6 @@
 package com.example
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -9,10 +10,13 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.os.Build
 import android.os.IBinder
 import android.text.TextUtils as AndroidTextUtils
@@ -23,6 +27,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.LinearInterpolator
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -50,6 +56,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.sin
 
 private const val TAG = "FloatingReaderService"
 private const val CHANNEL_ID = "sunovoice_floating_reader"
@@ -59,7 +66,8 @@ private const val ACTION_STOP_FLOATING = "com.example.ACTION_STOP_FLOATING"
 
 /**
  * True draggable system-overlay player that floats over Gemini / other apps
- * without blocking scrolling or redirecting away. Has a clear X close button.
+ * without blocking scrolling or redirecting away. Styled in Warm Studio Obsidian & Amber
+ * with live equalizer bars, drag handle pill, and a clear X close button.
  */
 class FloatingReaderService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -72,11 +80,16 @@ class FloatingReaderService : Service() {
 
     private var overlayView: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var statusDotView: View? = null
+    private var statusBadgeTextView: TextView? = null
     private var titleTextView: TextView? = null
     private var subtitleTextView: TextView? = null
     private var playPauseButton: ImageButton? = null
     private var speedButton: TextView? = null
     private var loadingSpinner: ProgressBar? = null
+    private var equalizerContainer: LinearLayout? = null
+    private var equalizerBars: List<View> = emptyList()
+    private var equalizerAnimator: ValueAnimator? = null
     private var progressBar: ProgressBar? = null
 
     private var activeSynthesisJob: Job? = null
@@ -190,43 +203,176 @@ class FloatingReaderService : Service() {
     @SuppressLint("ClickableViewAccessibility")
     private fun showFloatingCard() {
         val dm = resources.displayMetrics
-        val cardWidth = (dm.widthPixels - dp(28)).coerceAtMost(dp(420))
+        val cardWidth = (dm.widthPixels - dp(24)).coerceAtMost(dp(420))
 
+        // Studio Obsidian vertical gradient card with warm luminous amber border
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.parseColor("#F81E2435"),
+                    Color.parseColor("#F611151F"),
+                ),
+            ).apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(24).toFloat()
-                setColor(Color.parseColor("#F5141821"))
-                setStroke(dp(1), Color.parseColor("#88FFB547"))
+                cornerRadius = dp(26).toFloat()
+                setStroke(dp(1) + 1, Color.parseColor("#99FFB547"))
             }
-            elevation = dp(14).toFloat()
+            elevation = dp(18).toFloat()
         }
 
-        // Main row
+        // Top drag handle bar centered to clearly signal finger-drag affordance
+        val handlePill = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(4).toFloat()
+                setColor(Color.parseColor("#77FFB547"))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(9)
+                bottomMargin = dp(4)
+            }
+        }
+        card.addView(handlePill)
+
+        // Subtle header strip: glowing live dot + brand badge + circular close (×) button
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), 0, dp(10), 0)
+        }
+
+        val liveDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#FFB547"))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
+                marginEnd = dp(6)
+            }
+        }
+        statusDotView = liveDot
+
+        val badgeTv = TextView(this).apply {
+            text = "SUNOVOICE • LOADING"
+            setTextColor(Color.parseColor("#FFD28A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.08f
+        }
+        statusBadgeTextView = badgeTv
+
+        val badgePill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#26FFB547"))
+                setStroke(dp(1), Color.parseColor("#44FFB547"))
+            }
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            addView(liveDot)
+            addView(badgeTv)
+        }
+        headerRow.addView(badgePill)
+
+        val headerSpacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        headerRow.addView(headerSpacer)
+
+        val dragHint = TextView(this).apply {
+            text = "Drag"
+            setTextColor(Color.parseColor("#66F5F1EB"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setPadding(0, 0, dp(8), 0)
+        }
+        headerRow.addView(dragHint)
+
+        // Prominent circular X close button inside a 48dp touch area
+        val closeWrap = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            contentDescription = "Close floating player"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { stopAndDismiss() }
+        }
+        val closeCircle = ImageView(this).apply {
+            setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
+            imageTintList = ColorStateList.valueOf(Color.parseColor("#F5F1EB"))
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#33FFFFFF"))
+                setStroke(dp(1), Color.parseColor("#44FFFFFF"))
+            }
+            layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
+        }
+        closeWrap.addView(closeCircle)
+        headerRow.addView(closeWrap)
+        card.addView(headerRow)
+
+        // Main player row
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(6), dp(8))
+            setPadding(dp(14), dp(4), dp(12), dp(10))
         }
 
-        // Drag grip + status indicator
-        val gripView = TextView(this).apply {
-            text = "⋮⋮"
-            setTextColor(Color.parseColor("#99FFB547"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setPadding(dp(2), 0, dp(8), 0)
-        }
-        row.addView(gripView)
-
-        val spinner = ProgressBar(this).apply {
-            indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#FFB547"))
-            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
-                marginEnd = dp(10)
+        // Studio badge housing either loading spinner or animated equalizer bars
+        val eqBadge = FrameLayout(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(
+                    Color.parseColor("#38FFB547"),
+                    Color.parseColor("#1AFFB547"),
+                ),
+            ).apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), Color.parseColor("#66FFB547"))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+                marginEnd = dp(12)
             }
         }
+
+        val spinner = ProgressBar(this).apply {
+            indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#FFB547"))
+            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+        }
         loadingSpinner = spinner
-        row.addView(spinner)
+        eqBadge.addView(spinner)
+
+        val eqRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        val bars = (0 until 4).map { idx ->
+            View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(2).toFloat()
+                    setColor(if (idx % 2 == 0) Color.parseColor("#FFB547") else Color.parseColor("#FFD28A"))
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(3), dp(8 + (idx % 2) * 8)).apply {
+                    marginStart = if (idx == 0) 0 else dp(3)
+                }
+            }.also { eqRow.addView(it) }
+        }
+        equalizerBars = bars
+        equalizerContainer = eqRow
+        eqBadge.addView(eqRow)
+        row.addView(eqBadge)
 
         // Text column
         val textCol = LinearLayout(this).apply {
@@ -235,18 +381,19 @@ class FloatingReaderService : Service() {
         }
         val titleTv = TextView(this).apply {
             text = "SunoVoice"
-            setTextColor(Color.parseColor("#F5F1EB"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(Color.parseColor("#FAF6F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = AndroidTextUtils.TruncateAt.END
         }
         val subTv = TextView(this).apply {
             text = "Loading Hinglish voice…"
-            setTextColor(Color.parseColor("#B5BAC7"))
+            setTextColor(Color.parseColor("#B8C0D0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             maxLines = 2
             ellipsize = AndroidTextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
         }
         titleTextView = titleTv
         subtitleTextView = subTv
@@ -254,74 +401,90 @@ class FloatingReaderService : Service() {
         textCol.addView(subTv)
         row.addView(textCol)
 
-        // Speed toggle pill
+        // Styled speed pill button
         val speedTv = TextView(this).apply {
             text = "1.0x"
-            setTextColor(Color.parseColor("#FFB547"))
+            setTextColor(Color.parseColor("#FFD28A"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor("#2A3042"))
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#2A3246"))
+                setStroke(dp(1), Color.parseColor("#55FFB547"))
             }
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setPadding(dp(11), dp(9), dp(11), dp(9))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                marginStart = dp(6)
-                marginEnd = dp(4)
+                marginStart = dp(8)
+                marginEnd = dp(8)
             }
             setOnClickListener { cycleSpeed() }
         }
         speedButton = speedTv
         row.addView(speedTv)
 
-        // Circular amber Play / Pause button
+        // Glowing gradient circular Play / Pause button
         val playBtn = ImageButton(this).apply {
             setImageResource(android.R.drawable.ic_media_pause)
-            imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#3B2600"))
+            imageTintList = ColorStateList.valueOf(Color.parseColor("#2C1A00"))
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            background = GradientDrawable().apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(
+                    Color.parseColor("#FFD275"),
+                    Color.parseColor("#F59E0B"),
+                ),
+            ).apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#FFB547"))
+                setStroke(dp(1), Color.parseColor("#88FFF3D6"))
             }
+            elevation = dp(4).toFloat()
             contentDescription = "Play or pause"
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
-                marginStart = dp(4)
-            }
+            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
             setOnClickListener { playerEngine.togglePlayPause() }
         }
         playPauseButton = playBtn
         row.addView(playBtn)
 
-        // Clear X close button
-        val closeBtn = ImageButton(this).apply {
-            setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
-            imageTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#F5F1EB"))
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            background = null
-            contentDescription = "Close floating player"
-            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
-            setOnClickListener { stopAndDismiss() }
-        }
-        row.addView(closeBtn)
-
         card.addView(row)
 
-        // Bottom thin progress bar
+        // Rounded sleek bottom progress bar
         val pBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 1000
             progress = 0
-            progressTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#FFB547"))
-            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#2A3042"))
+            val trackBg = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(4).toFloat()
+                setColor(Color.parseColor("#293145"))
+            }
+            val fillDraw = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(
+                    Color.parseColor("#FFB547"),
+                    Color.parseColor("#FFE09E"),
+                ),
+            ).apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(4).toFloat()
+            }
+            progressDrawable = LayerDrawable(
+                arrayOf(
+                    trackBg,
+                    ClipDrawable(fillDraw, Gravity.START, ClipDrawable.HORIZONTAL),
+                )
+            ).apply {
+                setId(0, android.R.id.background)
+                setId(1, android.R.id.progress)
+            }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(3),
+                dp(4),
             ).apply {
-                setMargins(dp(18), 0, dp(18), dp(8))
+                setMargins(dp(16), 0, dp(16), dp(12))
             }
         }
         progressBar = pBar
@@ -347,7 +510,7 @@ class FloatingReaderService : Service() {
             y = (dm.heightPixels * 0.68f).toInt()
         }
 
-        // Smooth finger drag listener on the card (taps on buttons still fire cleanly!)
+        // Smooth finger drag listener on the card, header, handle & text column
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         var startRawX = 0f
         var startRawY = 0f
@@ -373,7 +536,7 @@ class FloatingReaderService : Service() {
                     }
                     if (dragging) {
                         val maxX = ((dm.widthPixels - cardWidth) / 2).coerceAtLeast(0)
-                        val maxY = (dm.heightPixels - dp(120)).coerceAtLeast(dp(40))
+                        val maxY = (dm.heightPixels - dp(150)).coerceAtLeast(dp(40))
                         params.x = (startX + dx).coerceIn(-maxX, maxX)
                         params.y = (startY + dy).coerceIn(dp(36), maxY)
                         runCatching { windowManager.updateViewLayout(card, params) }
@@ -389,7 +552,8 @@ class FloatingReaderService : Service() {
             }
         }
         card.setOnTouchListener(dragListener)
-        gripView.setOnTouchListener(dragListener)
+        handlePill.setOnTouchListener(dragListener)
+        headerRow.setOnTouchListener(dragListener)
         textCol.setOnTouchListener(dragListener)
 
         layoutParams = params
@@ -402,12 +566,49 @@ class FloatingReaderService : Service() {
         }
     }
 
+    private fun updateEqualizerAnimation(isPlaying: Boolean) {
+        if (isPlaying) {
+            if (equalizerAnimator?.isRunning == true) return
+            equalizerAnimator = ValueAnimator.ofFloat(0f, (Math.PI * 2.0).toFloat()).apply {
+                duration = 900L
+                repeatCount = ValueAnimator.INFINITE
+                interpolator = LinearInterpolator()
+                addUpdateListener { anim ->
+                    val phase = anim.animatedValue as Float
+                    equalizerBars.forEachIndexed { idx, bar ->
+                        val heightDp = 6f + 16f * ((sin(phase + idx * 1.15f) + 1f) / 2f)
+                        bar.layoutParams = (bar.layoutParams as LinearLayout.LayoutParams).apply {
+                            height = dp(heightDp.toInt())
+                        }
+                    }
+                }
+                start()
+            }
+        } else {
+            equalizerAnimator?.cancel()
+            equalizerAnimator = null
+            equalizerBars.forEachIndexed { idx, bar ->
+                bar.layoutParams = (bar.layoutParams as LinearLayout.LayoutParams).apply {
+                    height = dp(if (idx % 2 == 0) 7 else 13)
+                }
+            }
+        }
+    }
+
+    private fun setStatusBadge(label: String, dotColorHex: String) {
+        statusBadgeTextView?.text = label
+        (statusDotView?.background as? GradientDrawable)?.setColor(Color.parseColor(dotColorHex))
+    }
+
     private fun observePlayerState() {
         playerObserverJob?.cancel()
         playerObserverJob = serviceScope.launch {
             playerEngine.state.collect { st ->
                 val showSpinner = !st.isPrepared || st.isBufferingNext
                 loadingSpinner?.visibility = if (showSpinner) View.VISIBLE else View.GONE
+                equalizerContainer?.visibility = if (showSpinner) View.GONE else View.VISIBLE
+                updateEqualizerAnimation(!showSpinner && st.isPlaying)
+
                 playPauseButton?.setImageResource(
                     if (st.isPlaying) android.R.drawable.ic_media_pause
                     else android.R.drawable.ic_media_play
@@ -417,8 +618,16 @@ class FloatingReaderService : Service() {
                     val pct = ((st.positionMs * 1000L) / st.durationMs).toInt().coerceIn(0, 1000)
                     progressBar?.progress = pct
                 }
-                if (st.isPrepared && !st.isBufferingNext) {
-                    subtitleTextView?.text = "$currentStatusText • $currentVoiceLabel"
+                when {
+                    showSpinner -> setStatusBadge("SUNOVOICE • LOADING", "#FFB547")
+                    st.isPlaying -> {
+                        setStatusBadge("SUNOVOICE • PLAYING", "#4ADE80")
+                        subtitleTextView?.text = "$currentStatusText • $currentVoiceLabel"
+                    }
+                    else -> {
+                        setStatusBadge("SUNOVOICE • PAUSED", "#94A3B8")
+                        subtitleTextView?.text = "Paused • $currentVoiceLabel"
+                    }
                 }
             }
         }
@@ -429,9 +638,13 @@ class FloatingReaderService : Service() {
         currentText = text
         titleTextView?.text = TextUtils.deriveTitle(text)
         subtitleTextView?.text = "Loading fast Hinglish voice…"
-        subtitleTextView?.setTextColor(Color.parseColor("#B5BAC7"))
+        subtitleTextView?.setTextColor(Color.parseColor("#B8C0D0"))
         loadingSpinner?.visibility = View.VISIBLE
+        equalizerContainer?.visibility = View.GONE
+        updateEqualizerAnimation(false)
+        setStatusBadge("SUNOVOICE • LOADING", "#FFB547")
         progressBar?.progress = 0
+        overlayView?.setOnClickListener(null)
 
         activeSynthesisJob = serviceScope.launch {
             val prefs = runCatching { prefsRepository.preferences.first() }.getOrDefault(UserPreferences())
@@ -521,6 +734,9 @@ class FloatingReaderService : Service() {
 
     private fun showOverlayError(message: String) {
         loadingSpinner?.visibility = View.GONE
+        equalizerContainer?.visibility = View.GONE
+        updateEqualizerAnimation(false)
+        setStatusBadge("SUNOVOICE • TAP TO FIX", "#F87171")
         subtitleTextView?.setTextColor(Color.parseColor("#FFB4AB"))
         subtitleTextView?.text = if (message.contains("app check", ignoreCase = true)) {
             "App Check token invalid — open SunoVoice & Paste Token."
@@ -558,6 +774,7 @@ class FloatingReaderService : Service() {
     }
 
     private fun removeOverlayView() {
+        updateEqualizerAnimation(false)
         overlayView?.let { v ->
             runCatching { windowManager.removeView(v) }
         }
