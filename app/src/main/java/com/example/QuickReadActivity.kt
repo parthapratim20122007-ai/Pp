@@ -679,7 +679,8 @@ private fun FloatingQuickReadOverlay(
                                                 )
                                             }
                                         }
-                                    } else if (onCopyDebugToken != null) {
+                                    }
+                                    if (onCopyDebugToken != null) {
                                         Surface(
                                             shape = RoundedCornerShape(10.dp),
                                             color = colorScheme.errorContainer,
