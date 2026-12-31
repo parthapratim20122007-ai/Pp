@@ -210,6 +210,71 @@ object TextUtils {
         return result.filter { it.isNotBlank() }
     }
 
+    /**
+     * Splits text with a smaller opening chunk (~260 chars) so playback starts ASAP,
+     * followed by larger chunks (~620 chars) for smooth, low-overhead synthesis.
+     */
+    fun splitIntoProgressiveChunks(
+        rawText: String,
+        firstChunkMax: Int = 260,
+        restChunkMax: Int = 620,
+    ): List<String> {
+        val normalized = rawText.replace("\r\n", "\n").trim()
+        if (normalized.isEmpty()) return emptyList()
+        if (normalized.length <= firstChunkMax) return listOf(normalized)
+
+        val sentences = normalized
+            .split(SENTENCE_SPLIT_REGEX)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+        if (sentences.isEmpty()) return splitIntoChunks(normalized, restChunkMax)
+
+        val firstBuilder = StringBuilder()
+        var index = 0
+        while (index < sentences.size) {
+            val s = sentences[index]
+            if (firstBuilder.isEmpty()) {
+                if (s.length <= firstChunkMax + 80) {
+                    firstBuilder.append(s)
+                    index++
+                } else {
+                    // Very long first sentence -> split cleanly at comma/word boundary
+                    val cut = findNaturalBreak(s, firstChunkMax)
+                    val firstPart = s.substring(0, cut).trim()
+                    val remainder = s.substring(cut).trim()
+                    val restList = buildList {
+                        if (remainder.isNotEmpty()) add(remainder)
+                        for (i in index + 1 until sentences.size) add(sentences[i])
+                    }.joinToString(" ")
+                    val tailChunks = if (restList.isNotBlank()) splitIntoChunks(restList, restChunkMax) else emptyList()
+                    return listOf(firstPart) + tailChunks
+                }
+            } else if (firstBuilder.length + 1 + s.length <= firstChunkMax) {
+                firstBuilder.append(' ').append(s)
+                index++
+            } else {
+                break
+            }
+        }
+
+        val first = firstBuilder.toString().trim()
+        val remainingText = sentences.drop(index).joinToString(" ").trim()
+        val rest = if (remainingText.isNotEmpty()) splitIntoChunks(remainingText, restChunkMax) else emptyList()
+        return listOf(first) + rest
+    }
+
+    private fun findNaturalBreak(text: String, maxChars: Int): Int {
+        val safeMax = maxChars.coerceAtMost(text.length)
+        val commaIdx = text.lastIndexOf(',', safeMax)
+        if (commaIdx > safeMax / 2) return commaIdx + 1
+        val semicolonIdx = text.lastIndexOf(';', safeMax)
+        if (semicolonIdx > safeMax / 2) return semicolonIdx + 1
+        val spaceIdx = text.lastIndexOf(' ', safeMax)
+        if (spaceIdx > safeMax / 3) return spaceIdx
+        return safeMax
+    }
+
     fun formatDurationMs(durationMs: Long): String {
         val totalSeconds = (durationMs / 1000L).coerceAtLeast(0L)
         val hours = totalSeconds / 3600L

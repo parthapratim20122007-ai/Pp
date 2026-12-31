@@ -188,7 +188,7 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val prefs = preferences.value
-        startSynthesis(
+        startProgressiveSynthesis(
             text = rawText,
             voice = prefs.selectedVoice,
             style = prefs.deliveryStyle,
@@ -197,7 +197,7 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    private fun startSynthesis(
+    private fun startProgressiveSynthesis(
         text: String,
         voice: VoiceProfile,
         style: DeliveryStyle,
@@ -205,7 +205,18 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
         existingClipId: Long?,
     ) {
         activeSynthesisJob?.cancel()
-        playerEngine.pause()
+        val tempChunkFiles = mutableListOf<File>()
+        val title = TextUtils.deriveTitle(text)
+        val voiceLabel = "${voice.displayName} • ${style.label}"
+
+        playerEngine.beginProgressiveSession(
+            title = title,
+            voiceName = voiceLabel,
+            speed = speed,
+            onError = { msg ->
+                _uiState.update { it.copy(synthesisState = SynthesisState.Error(msg)) }
+            },
+        )
 
         activeSynthesisJob = viewModelScope.launch {
             _uiState.update {
@@ -215,15 +226,52 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             try {
-                val wavBytes = ttsService.synthesizeFullText(
+                val streamDir = withContext(Dispatchers.IO) {
+                    File(getApplication<Application>().cacheDir, "audio_stream").apply {
+                        mkdirs()
+                        listFiles()?.forEach { it.delete() }
+                    }
+                }
+
+                val mergedWavBytes = ttsService.synthesizeProgressive(
                     text = text,
                     voice = voice,
                     style = style,
-                    onProgress = { part, total ->
-                        _uiState.update {
-                            it.copy(
-                                synthesisState = SynthesisState.Generating(part, total, isPreview = false)
-                            )
+                    onChunkReady = { index, total, pcm ->
+                        val chunkWav = WavUtils.wrapPcmAsWav(
+                            pcmBytes = pcm.pcmBytes,
+                            sampleRate = pcm.sampleRate,
+                            channels = pcm.channels,
+                            bitsPerSample = pcm.bitsPerSample,
+                        )
+                        val chunkFile = withContext(Dispatchers.IO) {
+                            File(streamDir, "part_${index}_${System.nanoTime()}.wav").apply {
+                                writeBytes(chunkWav)
+                            }
+                        }
+                        tempChunkFiles.add(chunkFile)
+
+                        val peaks = withContext(Dispatchers.Default) {
+                            WavUtils.extractWaveformPeaks(chunkWav, barCount = 46)
+                        }
+
+                        // Immediately play Part 1 while remaining parts synthesize in parallel!
+                        playerEngine.enqueueProgressiveChunk(
+                            file = chunkFile,
+                            durationMs = pcm.durationMs,
+                            peaks = peaks,
+                        )
+
+                        if (index + 1 < total) {
+                            _uiState.update {
+                                it.copy(
+                                    synthesisState = SynthesisState.Generating(index + 2, total, isPreview = false)
+                                )
+                            }
+                        } else {
+                            _uiState.update {
+                                it.copy(synthesisState = SynthesisState.Idle)
+                            }
                         }
                     }
                 )
@@ -233,36 +281,30 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
                     voice = voice,
                     style = style,
                 )
-                val savedFile = clipRepository.saveAudioFile(clipId, wavBytes)
-                val peaks = withContext(Dispatchers.Default) {
-                    WavUtils.extractWaveformPeaks(wavBytes, barCount = 46)
+                val savedFile = clipRepository.saveAudioFile(clipId, mergedWavBytes)
+                val finalPeaks = withContext(Dispatchers.Default) {
+                    WavUtils.extractWaveformPeaks(mergedWavBytes, barCount = 46)
                 }
-                val estimatedMs = withContext(Dispatchers.Default) {
-                    WavUtils.toPcmAudio(wavBytes, "audio/wav").durationMs
+                val finalDurationMs = withContext(Dispatchers.Default) {
+                    WavUtils.toPcmAudio(mergedWavBytes, "audio/wav").durationMs
                 }
-                clipRepository.attachAudio(clipId, savedFile, estimatedMs)
+                clipRepository.attachAudio(clipId, savedFile, finalDurationMs)
 
+                playerEngine.markProgressiveComplete(
+                    finalFile = savedFile,
+                    clipId = clipId,
+                    finalPeaks = finalPeaks,
+                    finalDurationMs = finalDurationMs,
+                )
                 _uiState.update {
                     it.copy(
                         synthesisState = SynthesisState.Idle,
                         previewingVoiceId = null,
                     )
                 }
-
-                playerEngine.playFile(
-                    file = savedFile,
-                    title = TextUtils.deriveTitle(text),
-                    voiceName = "${voice.displayName} • ${style.label}",
-                    speed = speed,
-                    clipId = clipId,
-                    isPreview = false,
-                    waveformPeaks = peaks,
-                    onError = { msg ->
-                        _uiState.update { it.copy(synthesisState = SynthesisState.Error(msg)) }
-                    }
-                )
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Synthesis timed out", e)
+                playerEngine.stop()
                 _uiState.update {
                     it.copy(
                         synthesisState = SynthesisState.Error(
@@ -274,6 +316,7 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Synthesis failed", e)
+                playerEngine.stop()
                 _uiState.update {
                     it.copy(
                         synthesisState = SynthesisState.Error(
@@ -390,8 +433,7 @@ class SunoViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         } else {
-            // Audio file missing -> regenerate cleanly into same record
-            startSynthesis(
+            startProgressiveSynthesis(
                 text = clip.sourceText,
                 voice = voice,
                 style = style,

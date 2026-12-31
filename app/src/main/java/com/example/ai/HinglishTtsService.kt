@@ -17,11 +17,15 @@ import com.google.firebase.ai.type.Voice
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
 
 private const val TAG = "HinglishTtsService"
 private const val TTS_MODEL = "gemini-3.1-flash-tts-preview"
-private const val CHUNK_TIMEOUT_MS = 45_000L
+private const val CHUNK_TIMEOUT_MS = 35_000L
 
 class HinglishTtsService {
     private val modelCache = mutableMapOf<String, GenerativeModel>()
@@ -41,7 +45,7 @@ class HinglishTtsService {
 
     /**
      * Synthesizes a single text chunk verbatim using a natural Hinglish male voice.
-     * Does NOT translate or rewrite any words in [chunkText].
+     * Concise prompt minimizes token overhead for faster time-to-first-audio.
      */
     suspend fun synthesizeChunk(
         chunkText: String,
@@ -54,11 +58,9 @@ class HinglishTtsService {
         }
 
         val prompt = buildString {
-            appendLine("Read the exact text below aloud verbatim, word for word.")
-            appendLine("Do NOT translate, do NOT rewrite, do NOT summarize, and do NOT add any intro, outro, or commentary.")
-            appendLine("Speak with a natural, warm, clean Indian Hinglish male voice — authentic Hindi and English pronunciation as written, smooth pauses, zero robotic cadence.")
-            appendLine("Delivery style: ${style.instruction}.")
-            appendLine()
+            append("Read verbatim without translating or adding words. Natural Indian Hinglish male voice, ")
+            append(style.instruction)
+            append(":\n\n")
             append(cleaned)
         }
 
@@ -101,25 +103,39 @@ class HinglishTtsService {
     }
 
     /**
-     * Synthesizes full text by splitting into clean paragraph chunks and merging into one WAV.
+     * Progressive synthesis for fast time-to-first-audio:
+     * - Emits the small opening chunk immediately as soon as it returns.
+     * - Pre-fetches up to 2 upcoming chunks in parallel while earlier audio plays.
+     * - Returns the final merged WAV bytes of all chunks for offline Library replay & sharing.
      */
-    suspend fun synthesizeFullText(
+    suspend fun synthesizeProgressive(
         text: String,
         voice: VoiceProfile,
         style: DeliveryStyle,
-        onProgress: (currentPart: Int, totalParts: Int) -> Unit,
-    ): ByteArray {
-        val chunks = TextUtils.splitIntoChunks(text, maxChars = 700)
+        onChunkReady: suspend (index: Int, total: Int, pcm: PcmAudio) -> Unit,
+    ): ByteArray = coroutineScope {
+        val chunks = TextUtils.splitIntoProgressiveChunks(text)
         if (chunks.isEmpty()) {
             throw IllegalArgumentException("Please paste or enter some text first.")
         }
 
-        val audioChunks = mutableListOf<PcmAudio>()
-        chunks.forEachIndexed { index, chunk ->
-            onProgress(index + 1, chunks.size)
-            audioChunks.add(synthesizeChunk(chunk, voice, style))
+        // Launch bounded parallel requests (2 at a time) so Part 2 is ready while Part 1 speaks.
+        val semaphore = Semaphore(2)
+        val deferredChunks = chunks.map { chunk ->
+            async {
+                semaphore.withPermit {
+                    synthesizeChunk(chunk, voice, style)
+                }
+            }
         }
 
-        return WavUtils.mergeChunksToWav(audioChunks, pauseMs = 180)
+        val orderedAudio = mutableListOf<PcmAudio>()
+        for (i in deferredChunks.indices) {
+            val pcm = deferredChunks[i].await()
+            orderedAudio.add(pcm)
+            onChunkReady(i, chunks.size, pcm)
+        }
+
+        WavUtils.mergeChunksToWav(orderedAudio, pauseMs = 150)
     }
 }

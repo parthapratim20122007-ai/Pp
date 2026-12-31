@@ -21,12 +21,14 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.ArrayDeque
 
 private const val TAG = "AudioPlayerEngine"
 
 data class PlayerState(
     val isPlaying: Boolean = false,
     val isPrepared: Boolean = false,
+    val isBufferingNext: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val speed: Float = 1.0f,
@@ -38,6 +40,12 @@ data class PlayerState(
     val waveformPeaks: List<Float> = emptyList(),
 )
 
+private data class QueuedChunk(
+    val file: File,
+    val durationMs: Long,
+    val peaks: List<Float>,
+)
+
 class AudioPlayerEngine(context: Context) {
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -46,6 +54,15 @@ class AudioPlayerEngine(context: Context) {
     private var mediaPlayer: MediaPlayer? = null
     private var progressJob: Job? = null
     private var focusRequest: AudioFocusRequest? = null
+
+    private val chunkQueue = ArrayDeque<QueuedChunk>()
+    private var isProgressiveMode = false
+    private var queueCompleted = true
+    private var waitingForNextChunk = false
+    private var completedChunksDurationMs = 0L
+    private var currentChunkDurationMs = 0L
+    private var onPlaybackError: ((String) -> Unit)? = null
+    private var onAllChunksFinished: (() -> Unit)? = null
 
     private val _state = MutableStateFlow(PlayerState())
     val state: StateFlow<PlayerState> = _state.asStateFlow()
@@ -63,6 +80,111 @@ class AudioPlayerEngine(context: Context) {
         }
     }
 
+    fun beginProgressiveSession(
+        title: String,
+        voiceName: String,
+        speed: Float,
+        onError: ((String) -> Unit)? = null,
+        onFinished: (() -> Unit)? = null,
+    ) {
+        releaseMediaPlayer()
+        chunkQueue.clear()
+        isProgressiveMode = true
+        queueCompleted = false
+        waitingForNextChunk = true
+        completedChunksDurationMs = 0L
+        currentChunkDurationMs = 0L
+        onPlaybackError = onError
+        onAllChunksFinished = onFinished
+
+        _state.value = PlayerState(
+            isPlaying = false,
+            isPrepared = false,
+            isBufferingNext = true,
+            positionMs = 0L,
+            durationMs = 0L,
+            speed = speed,
+            activeTitle = title,
+            activeVoiceName = voiceName,
+            isPreview = false,
+            waveformPeaks = emptyList(),
+        )
+    }
+
+    fun enqueueProgressiveChunk(
+        file: File,
+        durationMs: Long,
+        peaks: List<Float>,
+    ) {
+        if (!isProgressiveMode) return
+        val item = QueuedChunk(file = file, durationMs = durationMs.coerceAtLeast(0L), peaks = peaks)
+        chunkQueue.addLast(item)
+
+        _state.update { current ->
+            val updatedPeaks = if (current.waveformPeaks.isEmpty()) peaks else current.waveformPeaks
+            current.copy(
+                durationMs = current.durationMs + item.durationMs,
+                waveformPeaks = updatedPeaks,
+            )
+        }
+
+        if (waitingForNextChunk) {
+            playNextQueuedChunk()
+        }
+    }
+
+    fun markProgressiveComplete(
+        finalFile: File?,
+        clipId: Long?,
+        finalPeaks: List<Float>?,
+        finalDurationMs: Long,
+    ) {
+        queueCompleted = true
+        _state.update { current ->
+            current.copy(
+                activeFilePath = finalFile?.absolutePath ?: current.activeFilePath,
+                activeClipId = clipId ?: current.activeClipId,
+                waveformPeaks = finalPeaks?.takeIf { it.isNotEmpty() } ?: current.waveformPeaks,
+                durationMs = finalDurationMs.coerceAtLeast(current.durationMs),
+                isBufferingNext = if (waitingForNextChunk && chunkQueue.isEmpty()) false else current.isBufferingNext,
+            )
+        }
+        if (waitingForNextChunk && chunkQueue.isEmpty()) {
+            waitingForNextChunk = false
+            onAllChunksFinished?.invoke()
+        }
+    }
+
+    private fun playNextQueuedChunk() {
+        val next = chunkQueue.pollFirst() ?: run {
+            waitingForNextChunk = true
+            stopProgressTicker()
+            if (queueCompleted) {
+                waitingForNextChunk = false
+                abandonAudioFocus()
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBufferingNext = false,
+                        positionMs = it.durationMs,
+                    )
+                }
+                onAllChunksFinished?.invoke()
+            } else {
+                _state.update { it.copy(isPlaying = false, isBufferingNext = true) }
+            }
+            return
+        }
+
+        waitingForNextChunk = false
+        currentChunkDurationMs = next.durationMs
+        prepareAndStart(
+            file = next.file,
+            isChunk = true,
+            fallbackDurationMs = next.durationMs,
+        )
+    }
+
     fun playFile(
         file: File,
         title: String,
@@ -72,6 +194,7 @@ class AudioPlayerEngine(context: Context) {
         isPreview: Boolean = false,
         waveformPeaks: List<Float> = emptyList(),
         onError: ((String) -> Unit)? = null,
+        onFinished: (() -> Unit)? = null,
     ) {
         if (!file.exists() || file.length() == 0L) {
             onError?.invoke("Audio file missing or empty.")
@@ -79,6 +202,41 @@ class AudioPlayerEngine(context: Context) {
         }
 
         releaseMediaPlayer()
+        chunkQueue.clear()
+        isProgressiveMode = false
+        queueCompleted = true
+        waitingForNextChunk = false
+        completedChunksDurationMs = 0L
+        currentChunkDurationMs = 0L
+        onPlaybackError = onError
+        onAllChunksFinished = onFinished
+
+        _state.update {
+            it.copy(
+                isPrepared = false,
+                isPlaying = false,
+                isBufferingNext = false,
+                positionMs = 0L,
+                durationMs = 0L,
+                speed = speed,
+                activeFilePath = file.absolutePath,
+                activeClipId = clipId,
+                activeTitle = title,
+                activeVoiceName = voiceName,
+                isPreview = isPreview,
+                waveformPeaks = waveformPeaks,
+            )
+        }
+
+        prepareAndStart(file = file, isChunk = false, fallbackDurationMs = 0L)
+    }
+
+    private fun prepareAndStart(
+        file: File,
+        isChunk: Boolean,
+        fallbackDurationMs: Long,
+    ) {
+        releaseMediaPlayerOnly()
 
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -92,50 +250,61 @@ class AudioPlayerEngine(context: Context) {
             player.setAudioAttributes(attrs)
             player.setDataSource(file.absolutePath)
             player.setOnPreparedListener { mp ->
-                val totalMs = mp.duration.toLong().coerceAtLeast(0L)
+                val chunkMs = mp.duration.toLong().coerceAtLeast(fallbackDurationMs)
+                if (isChunk) {
+                    currentChunkDurationMs = chunkMs
+                } else {
+                    _state.update { it.copy(durationMs = chunkMs) }
+                }
+
                 _state.update {
                     it.copy(
                         isPrepared = true,
                         isPlaying = true,
-                        positionMs = 0L,
-                        durationMs = totalMs,
-                        speed = speed,
-                        activeFilePath = file.absolutePath,
-                        activeClipId = clipId,
-                        activeTitle = title,
-                        activeVoiceName = voiceName,
-                        isPreview = isPreview,
-                        waveformPeaks = waveformPeaks,
+                        isBufferingNext = false,
                     )
                 }
                 requestAudioFocus(attrs)
-                applyPlaybackSpeed(mp, speed)
+                applyPlaybackSpeed(mp, _state.value.speed)
                 mp.start()
                 startProgressTicker()
             }
             player.setOnCompletionListener {
                 stopProgressTicker()
-                abandonAudioFocus()
-                _state.update {
-                    it.copy(
-                        isPlaying = false,
-                        positionMs = it.durationMs,
-                    )
+                if (isChunk && isProgressiveMode) {
+                    completedChunksDurationMs += currentChunkDurationMs
+                    playNextQueuedChunk()
+                } else {
+                    abandonAudioFocus()
+                    _state.update {
+                        it.copy(
+                            isPlaying = false,
+                            isBufferingNext = false,
+                            positionMs = it.durationMs,
+                        )
+                    }
+                    onAllChunksFinished?.invoke()
                 }
             }
             player.setOnErrorListener { _, what, extra ->
                 Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
                 stopProgressTicker()
                 abandonAudioFocus()
-                _state.update { it.copy(isPlaying = false, isPrepared = false) }
-                onError?.invoke("Playback error ($what). Try generating again.")
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBufferingNext = false,
+                        isPrepared = false,
+                    )
+                }
+                onPlaybackError?.invoke("Playback error ($what). Try again.")
                 true
             }
             player.prepareAsync()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to prepare audio file: ${file.absolutePath}", e)
-            releaseMediaPlayer()
-            onError?.invoke(e.localizedMessage ?: "Unable to play audio.")
+            releaseMediaPlayerOnly()
+            onPlaybackError?.invoke(e.localizedMessage ?: "Unable to play audio.")
         }
     }
 
@@ -150,7 +319,7 @@ class AudioPlayerEngine(context: Context) {
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
             requestAudioFocus(attrs)
-            if (_state.value.positionMs >= _state.value.durationMs - 150L && _state.value.durationMs > 0L) {
+            if (!isProgressiveMode && _state.value.positionMs >= _state.value.durationMs - 150L && _state.value.durationMs > 0L) {
                 mp.seekTo(0)
             }
             applyPlaybackSpeed(mp, _state.value.speed)
@@ -168,10 +337,12 @@ class AudioPlayerEngine(context: Context) {
             }
         }
         stopProgressTicker()
+        val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
+        val combined = if (isProgressiveMode) completedChunksDurationMs + pos else pos
         _state.update {
             it.copy(
                 isPlaying = false,
-                positionMs = runCatching { mp.currentPosition.toLong() }.getOrDefault(it.positionMs),
+                positionMs = combined.coerceIn(0L, it.durationMs),
             )
         }
     }
@@ -179,10 +350,19 @@ class AudioPlayerEngine(context: Context) {
     fun seekTo(positionMs: Long) {
         val mp = mediaPlayer ?: return
         if (!_state.value.isPrepared) return
-        val clamped = positionMs.coerceIn(0L, _state.value.durationMs)
-        runCatching {
-            mp.seekTo(clamped.toInt())
-            _state.update { it.copy(positionMs = clamped) }
+        if (isProgressiveMode) {
+            // Seeking inside the active chunk
+            val localTarget = (positionMs - completedChunksDurationMs).coerceIn(0L, currentChunkDurationMs)
+            runCatching {
+                mp.seekTo(localTarget.toInt())
+                _state.update { it.copy(positionMs = (completedChunksDurationMs + localTarget).coerceIn(0L, it.durationMs)) }
+            }
+        } else {
+            val clamped = positionMs.coerceIn(0L, _state.value.durationMs)
+            runCatching {
+                mp.seekTo(clamped.toInt())
+                _state.update { it.copy(positionMs = clamped) }
+            }
         }
     }
 
@@ -201,11 +381,18 @@ class AudioPlayerEngine(context: Context) {
 
     fun stop() {
         releaseMediaPlayer()
+        chunkQueue.clear()
+        isProgressiveMode = false
+        queueCompleted = true
+        waitingForNextChunk = false
+        completedChunksDurationMs = 0L
+        currentChunkDurationMs = 0L
         _state.value = PlayerState(speed = _state.value.speed)
     }
 
     fun release() {
         releaseMediaPlayer()
+        chunkQueue.clear()
         scope.cancel()
     }
 
@@ -213,7 +400,7 @@ class AudioPlayerEngine(context: Context) {
         runCatching {
             val params = PlaybackParams().apply {
                 this.speed = speed
-                this.pitch = 1.0f // Natural pitch preservation for clean speech
+                this.pitch = 1.0f
             }
             mp.playbackParams = params
         }.onFailure {
@@ -227,8 +414,9 @@ class AudioPlayerEngine(context: Context) {
             while (isActive) {
                 val mp = mediaPlayer
                 if (mp != null && _state.value.isPrepared) {
-                    val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(_state.value.positionMs)
-                    _state.update { it.copy(positionMs = pos.coerceIn(0L, it.durationMs)) }
+                    val localPos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
+                    val combined = if (isProgressiveMode) completedChunksDurationMs + localPos else localPos
+                    _state.update { it.copy(positionMs = combined.coerceIn(0L, it.durationMs)) }
                 }
                 delay(80L)
             }
@@ -240,19 +428,17 @@ class AudioPlayerEngine(context: Context) {
         progressJob = null
     }
 
-    private fun releaseMediaPlayer() {
+    private fun releaseMediaPlayerOnly() {
         stopProgressTicker()
-        abandonAudioFocus()
-        runCatching {
-            mediaPlayer?.stop()
-        }
-        runCatching {
-            mediaPlayer?.reset()
-        }
-        runCatching {
-            mediaPlayer?.release()
-        }
+        runCatching { mediaPlayer?.stop() }
+        runCatching { mediaPlayer?.reset() }
+        runCatching { mediaPlayer?.release() }
         mediaPlayer = null
+    }
+
+    private fun releaseMediaPlayer() {
+        releaseMediaPlayerOnly()
+        abandonAudioFocus()
     }
 
     private fun requestAudioFocus(attrs: AudioAttributes) {
